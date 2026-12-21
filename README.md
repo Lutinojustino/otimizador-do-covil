@@ -1,5 +1,12 @@
 # Otimizador do Covil — Rust nativo (Windows)
 
+> 🚧 **Projeto em construção.** Este repositório guarda a evolução do
+> Otimizador do Covil versão a versão, do protótipo em Go à v1.6.4 em Rust.
+> A v1.6.4 ainda está em teste e novas versões continuam saindo — use por
+> sua conta, lendo o que cada botão faz. O histórico completo está no
+> [CHANGELOG.md](CHANGELOG.md) e as notas de cada versão em
+> [`docs/versoes/`](docs/versoes/).
+
 Aplicativo **só de otimização do Windows**, com a identidade visual do Covil,
 agora em **Rust nativo**: janela própria do Windows, **sem abrir navegador**
 e **sem Electron**.
