@@ -273,9 +273,78 @@ $lines -join "`n"
 "#;
 
 /// Executa uma ação pelo ID e devolve a linha de registro para a interface.
+/// Primeira linha útil do erro, sem o despejo técnico do PowerShell.
+fn short_error(error: &str) -> String {
+    let line = error
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("erro desconhecido");
+    // "Set-DnsClientServerAddress : Acesso a um recurso..." -> só a parte útil
+    let cleaned = match line.split_once(" : ") {
+        Some((_, rest)) if rest.len() > 10 => rest,
+        _ => line,
+    };
+    cleaned.chars().take(220).collect()
+}
+
+/// Ações que só funcionam como administrador. Sem elevação, o app pede
+/// UAC na hora em vez de devolver "Acesso negado" (foi o erro do DNS).
+fn action_needs_admin(id: &str) -> bool {
+    matches!(
+        id,
+        "dns_cloudflare"
+            | "dns_auto"
+            | "hags_on"
+            | "restore_point"
+            | "clean_deep"
+    )
+}
+
+/// Roda uma ação no ajudante elevado do próprio app e traz o resultado.
+fn run_elevated_action(id: &str) -> String {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return format!("✗ Não consegui localizar o próprio app: {e}"),
+    };
+    let result_file = std::env::temp_dir().join(format!(
+        "otimizador-covil-acao-{}.txt",
+        std::process::id()
+    ));
+    let script = format!(
+        "$p=Start-Process -FilePath {} -ArgumentList '--executar-acao',{},{} -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \"codigo=$($p.ExitCode)\"",
+        ps_quote(&exe.to_string_lossy()),
+        ps_quote(id),
+        ps_quote(&result_file.to_string_lossy())
+    );
+    match run_ps(&script) {
+        Ok(_) => {
+            let message = std::fs::read_to_string(&result_file)
+                .unwrap_or_else(|_| "✗ O ajudante elevado não devolveu resultado.".into());
+            let _ = std::fs::remove_file(&result_file);
+            message
+        }
+        Err(e) => format!(
+            "✗ Precisa de administrador e o pedido foi recusado/cancelado: {}",
+            short_error(&e)
+        ),
+    }
+}
+
+/// Modo ajudante elevado: --executar-acao <id> <arquivo-resultado>
+fn action_helper_mode() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 4 || args[1] != "--executar-acao" {
+        return false;
+    }
+    let result = do_action(&args[2]);
+    let _ = std::fs::write(&args[3], result);
+    true
+}
+
 fn do_action(id: &str) -> String {
     let ok = |title: &str, msg: &str| format!("✓ {title}: {msg}");
-    let fail = |title: &str, msg: &str| format!("✗ {title}: {msg}");
+    let fail = |title: &str, msg: &str| format!("✗ {title}: {}", short_error(msg));
     match id {
         "clean_temp" => clean_temp(),
         "empty_recycle" => match run_ps("Clear-RecycleBin -Force -ErrorAction Stop; 'ok'") {
@@ -1712,7 +1781,8 @@ fn confirm_text(id: &str) -> Option<&'static str> {
 #[cfg(windows)]
 mod win {
     use super::{
-        auto_restore_point, clean_residues, confirm_text, diagnostic, do_action, installed_programs,
+        action_needs_admin, auto_restore_point, clean_residues, confirm_text, diagnostic,
+        do_action, installed_programs, run_elevated_action,
         is_admin, is_modifying, mark_protected_cache, residue_needs_admin, run_ps,
         run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
         uninstall_program, InstalledProgram, Residue,
@@ -2814,28 +2884,26 @@ mod win {
     }
 
     fn run_action_async(action: &'static str) {
-        let friendly = match action {
-            "health_score" => "analisando a saúde do PC",
-            "clean_temp" => "limpando temporários",
-            "empty_recycle" => "esvaziando a Lixeira",
-            "modo_live" => "aplicando o Modo Live",
-            "otimizacao_completa" => "aplicando a otimização completa",
-            "benchmark" => "rodando o benchmark",
-            "analyze_cleanup" => "analisando a limpeza",
-            "clean_deep" => "fazendo a limpeza profunda",
-            "debloat_list" => "listando bloatware",
-            "debloat_remove" => "removendo bloatware",
-            "drivers_check" => "verificando drivers",
-            "winget_list" => "listando atualizações de apps",
-            "winget_upgrade_all" => "atualizando todos os apps (demora)",
-            "temperatures" => "medindo temperaturas",
-            "export_report" => "exportando o relatório",
-            other => other,
-        };
-        append_log(&format!("… {friendly}"));
+        let friendly = BUTTONS
+            .iter()
+            .find(|(_, id, _)| *id == action)
+            .map(|(_, _, label)| *label)
+            .unwrap_or(action);
+        let needs_admin = action_needs_admin(action) && !is_admin();
+        if needs_admin {
+            append_log(&format!(
+                "… {friendly} precisa de administrador — pedindo o UAC para fazer de verdade"
+            ));
+        } else {
+            append_log(&format!("… {friendly}"));
+        }
         let main = MAIN_HWND.load(Ordering::SeqCst);
         std::thread::spawn(move || {
-            let result = do_action(action);
+            let result = if needs_admin {
+                run_elevated_action(action)
+            } else {
+                do_action(action)
+            };
             let boxed = Box::into_raw(Box::new(result)) as LPARAM;
             unsafe {
                 PostMessageW(main as HWND, WM_APP_LOG, 0, boxed);
@@ -3417,7 +3485,7 @@ mod win {
 }
 
 fn main() {
-    if residue_helper_mode() {
+    if residue_helper_mode() || action_helper_mode() {
         return;
     }
     #[cfg(windows)]

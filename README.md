@@ -12,6 +12,10 @@ Win32 direta e **zero dependências externas**: executável de poucos
 centenas de KB e consumo mínimo. Para um otimizador, seria ironia o app
 ser o programa mais pesado do PC.
 
+Ação que exige administrador (DNS Cloudflare/automático, HAGS, ponto de
+restauração manual, limpeza profunda) pede UAC na hora quando o app abriu
+sem elevação, em vez de devolver “Acesso negado”.
+
 Limpar resíduo em área do sistema (registro HKLM, Program Files,
 ProgramData) pede administrador (UAC) na hora da limpeza, mesmo que o app
 tenha aberto sem elevação pelo cache de proteção; o que falhar continua na
