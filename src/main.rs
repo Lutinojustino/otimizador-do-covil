@@ -305,7 +305,6 @@ fn action_needs_admin(id: &str) -> bool {
             | "hags_on"
             | "restore_point"
             | "clean_deep"
-            | "widgets_off"
     )
 }
 
@@ -534,9 +533,7 @@ fn do_action(id: &str) -> String {
             );
             match (a, b) {
                 (Ok(_), Ok(_)) => ok("Widgets/Copilot fora da barra de tarefas", "menos coisa rodando e chamando atenção. Reversível nas Configurações da barra de tarefas."),
-                (Ok(_), Err(_)) => ok("Widgets fora da barra de tarefas", "o botão do Copilot o Windows protegeu nesta versão; desligue em Configurações → Personalização → Barra de tarefas se ele aparecer."),
-                (Err(_), Ok(_)) => ok("Copilot fora da barra de tarefas", "o ícone de Widgets/Notícias o Windows protegeu nesta versão; desligue em Configurações → Personalização → Barra de tarefas."),
-                (Err(e), Err(_)) => fail("Widgets/Copilot", &e),
+                (Err(e), _) | (_, Err(e)) => fail("Widgets/Copilot", &e),
             }
         }
         "otimizacao_completa" => {
@@ -1203,6 +1200,179 @@ fn folder_size_mb(path: &PathBuf) -> f64 {
     total as f64 / 1024.0 / 1024.0
 }
 
+/// Tamanho da pasta com teto de entradas: devolve None se estourar o teto
+/// (pasta gigante de jogo) em vez de travar a interface medindo.
+fn folder_size_mb_capped(path: &PathBuf, max_entries: usize) -> Option<f64> {
+    fn walk(dir: &PathBuf, total: &mut u64, count: &mut usize, max: usize) -> bool {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                *count += 1;
+                if *count > max {
+                    return false;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_dir() {
+                        if !walk(&entry.path(), total, count, max) {
+                            return false;
+                        }
+                    } else {
+                        *total += meta.len();
+                    }
+                }
+            }
+        }
+        true
+    }
+    let mut total = 0u64;
+    let mut count = 0usize;
+    if walk(path, &mut total, &mut count, max_entries) {
+        Some(total as f64 / 1024.0 / 1024.0)
+    } else {
+        None
+    }
+}
+
+/// Arquivo alterado mais recentemente dentro da pasta (recursivo, com teto).
+/// A data da pasta de topo NÃO serve como "último uso": no NTFS ela não muda
+/// quando o programa mexe em arquivos nas subpastas.
+fn folder_newest_activity(path: &PathBuf) -> Option<SystemTime> {
+    fn walk(dir: &PathBuf, newest: &mut Option<SystemTime>, count: &mut usize, depth: usize) {
+        if depth > 6 || *count > 20000 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                *count += 1;
+                if *count > 20000 {
+                    return;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if newest.map(|n| modified > n).unwrap_or(true) {
+                            *newest = Some(modified);
+                        }
+                    }
+                    if meta.is_dir() {
+                        walk(&entry.path(), newest, count, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    let mut newest = None;
+    let mut count = 0usize;
+    walk(path, &mut newest, &mut count, 0);
+    newest
+}
+
+fn format_size_mb(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0).replace('.', ",")
+    } else if mb >= 1.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.1} MB", mb).replace('.', ",")
+    }
+}
+
+/// Pastas que o usuário mandou ignorar na varredura de órfãs (falso positivo
+/// confirmado por ele não volta a cada escaneamento).
+fn ignored_residue_paths() -> Vec<String> {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let file = PathBuf::from(base)
+        .join("OtimizadorDoCovil")
+        .join("residuos-ignorados.txt");
+    std::fs::read_to_string(file)
+        .map(|text| {
+            text.lines()
+                .map(|l| l.trim().to_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ignore_residue_path(path: &str) -> String {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return "Não consegui localizar a pasta de dados do app para guardar o ignorado.".into();
+    };
+    let dir = PathBuf::from(base).join("OtimizadorDoCovil");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("residuos-ignorados.txt");
+    let mut current = std::fs::read_to_string(&file).unwrap_or_default();
+    if !current
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case(path))
+    {
+        if !current.is_empty() && !current.ends_with('\n') {
+            current.push('\n');
+        }
+        current.push_str(path);
+        current.push('\n');
+        if std::fs::write(&file, current).is_err() {
+            return format!("Não consegui guardar {path} na lista de ignorados.");
+        }
+    }
+    format!("Ignorado daqui pra frente: {path} não aparece mais como pasta órfã.")
+}
+
+/// Tudo que prova que um programa existe neste PC, para a varredura de órfãs
+/// não acusar pasta de programa vivo: registro de desinstalação INTEIRO (sem
+/// filtrar SystemComponent nem exigir UninstallString), pacotes da Microsoft
+/// Store (Appx/MSIX), atalhos do Menu Iniciar/Área de Trabalho e seus alvos,
+/// processos rodando e serviços. Devolve (tokens de nome, caminhos).
+fn known_program_markers() -> (Vec<String>, Vec<String>) {
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$caminhos=@('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+Get-ItemProperty $caminhos | ForEach-Object { "$($_.DisplayName)`t$($_.Publisher)`t$($_.InstallLocation)" }
+Get-AppxPackage | ForEach-Object { "$($_.Name)`t$($_.Publisher)`t$($_.InstallLocation)" }
+$shell=New-Object -ComObject WScript.Shell
+$pastas=@("$env:USERPROFILE\Desktop","C:\Users\Public\Desktop","$env:APPDATA\Microsoft\Windows\Start Menu\Programs","C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
+foreach($pasta in $pastas){
+  Get-ChildItem $pasta -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {
+    "$($_.BaseName)`t`t$($shell.CreateShortcut($_.FullName).TargetPath)"
+  }
+}
+Get-Process | ForEach-Object { "$($_.ProcessName)`t`t$($_.Path)" }
+Get-CimInstance Win32_Service | ForEach-Object { "$($_.Name) $($_.DisplayName)`t`t$($_.PathName)" }
+"#;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    if let Ok(out) = run_ps(script) {
+        for line in out.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            for (i, field) in fields.iter().enumerate() {
+                let field = field.trim().trim_matches('"');
+                if field.is_empty() {
+                    continue;
+                }
+                for token in field.split(|c: char| !c.is_alphanumeric()) {
+                    let token = token.to_lowercase();
+                    if token.len() >= 4 && !tokens.contains(&token) {
+                        tokens.push(token);
+                    }
+                }
+                if i == 2 && field.contains(":\\") {
+                    let clean = field
+                        .split(" -")
+                        .next()
+                        .unwrap_or(field)
+                        .trim()
+                        .trim_matches('"')
+                        .to_lowercase();
+                    if !clean.is_empty() && !paths.contains(&clean) {
+                        paths.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    (tokens, paths)
+}
+
 /// Procura o que sobrou de um programa específico depois de desinstalar.
 fn scan_program_residues(prog: &InstalledProgram) -> Vec<Residue> {
     let mut residues: Vec<Residue> = Vec::new();
@@ -1387,13 +1557,10 @@ foreach($pasta in $pastas){
     // Pastas órfãs prováveis em AppData/ProgramData (sem programa instalado
     // correspondente e sem mexer há mais de 30 dias) — marcadas como
     // "possível" para o usuário conferir antes de apagar.
-    let installed = installed_programs();
-    let mut known: Vec<String> = Vec::new();
-    for prog in &installed {
-        known.extend(name_tokens(&prog.name, &prog.publisher));
-        known.push(normalize(&prog.name));
-        known.push(normalize(&prog.publisher));
-    }
+    // Programa vivo não é órfã: cruza registro inteiro, pacotes da loja,
+    // atalhos, processos e serviços (o Claude instalado já foi acusado aqui).
+    let (known, known_paths) = known_program_markers();
+    let ignored = ignored_residue_paths();
     let protected = [
         "microsoft", "windows", "google", "mozilla", "nvidia", "amd", "intel", "steam",
         "discord", "spotify", "packages", "temp", "cache", "crashpad", "squirreltemp",
@@ -1411,23 +1578,34 @@ foreach($pasta in $pastas){
                     continue;
                 }
                 let folder_norm = normalize(&entry.file_name().to_string_lossy());
+                let path_lower = path.to_string_lossy().to_lowercase();
                 if folder_norm.len() < 4
                     || protected.contains(&folder_norm.as_str())
-                    || known.iter().any(|k| !k.is_empty() && (folder_norm.contains(k.as_str()) || k.contains(&folder_norm)))
+                    || ignored.contains(&path_lower)
+                    || known.iter().any(|k| {
+                        !k.is_empty()
+                            && (folder_norm == *k
+                                || folder_norm.contains(k.as_str())
+                                || k.contains(&folder_norm))
+                    })
+                    || known_paths.iter().any(|known_path| {
+                        known_path.starts_with(&path_lower)
+                            || path_lower.starts_with(known_path.as_str())
+                    })
                 {
                     continue;
                 }
-                let old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .map(|m| m < cutoff)
+                // "Sem uso" pelo arquivo mais recente DENTRO da pasta, nunca
+                // pela data da pasta de topo. Sem conseguir medir, não acusa.
+                let old = folder_newest_activity(&path)
+                    .map(|newest| newest < cutoff)
                     .unwrap_or(false);
                 if old {
                     residues.push((
                         "orfa".into(),
                         format!(
-                            "Possível resíduo (pasta órfã, {:.1} MB, sem uso há +30 dias — confira): {}",
-                            folder_size_mb(&path),
+                            "Possível resíduo (pasta órfã, {}, sem arquivo alterado há +30 dias — confira): {}",
+                            format_size_mb(folder_size_mb(&path)),
                             path.display()
                         ),
                         path.to_string_lossy().into(),
@@ -1697,13 +1875,191 @@ fn residue_helper_mode() -> bool {
     true
 }
 
+/// Separa "executável + argumentos" de uma UninstallString do registro.
+/// Aceita caminho entre aspas e caminho sem aspas com espaços (termina em
+/// .exe/.msi/.bat/.cmd). Devolve None se não der para separar com segurança.
+fn split_uninstall_command(command: &str) -> Option<(String, String)> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    if let Some(rest) = command.strip_prefix('"') {
+        let (exe, args) = rest.split_once('"')?;
+        return Some((exe.trim().to_string(), args.trim().to_string()));
+    }
+    let lower = command.to_lowercase();
+    for ext in [".exe", ".msi", ".bat", ".cmd"] {
+        if let Some(pos) = lower.find(ext) {
+            let end = pos + ext.len();
+            // O que vem depois da extensão tem que ser espaço ou fim.
+            if end == command.len() || command[end..].starts_with(char::is_whitespace) {
+                return Some((
+                    command[..end].trim().to_string(),
+                    command[end..].trim().to_string(),
+                ));
+            }
+        }
+    }
+    // Sem extensão reconhecível: primeiro token é o programa.
+    match command.split_once(char::is_whitespace) {
+        Some((exe, args)) => Some((exe.trim().to_string(), args.trim().to_string())),
+        None => Some((command.to_string(), String::new())),
+    }
+}
+
+/// Quebra a linha de argumentos do jeito que o Windows quebra
+/// (CommandLineToArgvW): aspas agrupam, barra antes de aspas escapa.
+fn split_windows_args(args: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = args.chars().peekable();
+    let mut has_current = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let mut count = 1;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..count / 2 {
+                        current.push('\\');
+                    }
+                    if count % 2 == 1 {
+                        current.push('"');
+                        chars.next();
+                    }
+                    has_current = true;
+                } else {
+                    for _ in 0..count {
+                        current.push('\\');
+                    }
+                    has_current = true;
+                }
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                has_current = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_current {
+                    out.push(std::mem::take(&mut current));
+                    has_current = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_current = true;
+            }
+        }
+    }
+    if has_current {
+        out.push(current);
+    }
+    out
+}
+
+/// Roda o desinstalador SEM janela preta de cmd: lança o executável direto e
+/// espera, avisando o andamento a cada 30s. Só cai para cmd (oculto) se o
+/// comando for .bat/.cmd ou tiver operador de shell. Devolve a descrição do
+/// resultado (código de saída ou o que aconteceu).
+fn run_uninstaller(command: &str, quiet: bool, progress: &dyn Fn(String)) -> Result<String, String> {
+    let (exe, args) = split_uninstall_command(command)
+        .ok_or_else(|| "não consegui interpretar o comando de desinstalação".to_string())?;
+    let exe_lower = exe.to_lowercase();
+    let needs_shell = exe_lower.ends_with(".bat")
+        || exe_lower.ends_with(".cmd")
+        || command.contains("&&")
+        || command.contains("||")
+        || command.contains(" >")
+        || command.contains(" |");
+    let started = std::time::Instant::now();
+    let mut last_notice = std::time::Instant::now();
+    let mut wait_child = |child: &mut std::process::Child| -> Result<String, String> {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(match status.code() {
+                        Some(code) => format!("código {code}"),
+                        None => "terminou sem código".to_string(),
+                    });
+                }
+                Ok(None) => {
+                    if started.elapsed() > Duration::from_secs(15 * 60) {
+                        return Err(
+                            "o desinstalador passou de 15 minutos e continua aberto; \
+                             conclua ou cancele na janela dele e confira a lista depois"
+                                .to_string(),
+                        );
+                    }
+                    if last_notice.elapsed() >= Duration::from_secs(30) {
+                        last_notice = std::time::Instant::now();
+                        progress(format!(
+                            "… ainda desinstalando ({}s) — sem janela preta, é o desinstalador trabalhando{}",
+                            started.elapsed().as_secs(),
+                            if quiet { " em silêncio" } else { "" }
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => return Err(format!("perdi o desinstalador de vista: {e}")),
+            }
+        }
+    };
+
+    if needs_shell {
+        // Último recurso, e mesmo assim o cmd fica OCULTO.
+        let script = format!(
+            "$p=Start-Process cmd.exe -ArgumentList '/c',{} -Wait -PassThru -WindowStyle Hidden; \"codigo=$($p.ExitCode)\"",
+            ps_quote(command)
+        );
+        return run_ps(&script).map(|out| out.replace("codigo=", "código "));
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(split_windows_args(&args));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if quiet {
+            // Desinstalação silenciosa não abre console nenhum.
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+    match cmd.spawn() {
+        Ok(mut child) => wait_child(&mut child),
+        Err(e) if e.raw_os_error() == Some(740) => {
+            // ERROR_ELEVATION_REQUIRED: o desinstalador pede administrador.
+            progress("… o desinstalador pediu administrador (UAC) — aprove para ele continuar".into());
+            let script = if args.is_empty() {
+                format!(
+                    "$p=Start-Process {} -Verb RunAs -Wait -PassThru; \"codigo=$($p.ExitCode)\"",
+                    ps_quote(&exe)
+                )
+            } else {
+                format!(
+                    "$p=Start-Process {} -ArgumentList {} -Verb RunAs -Wait -PassThru; \"codigo=$($p.ExitCode)\"",
+                    ps_quote(&exe),
+                    ps_quote(&args)
+                )
+            };
+            run_ps(&script).map(|out| out.replace("codigo=", "código "))
+        }
+        Err(e) => Err(format!("não consegui abrir o desinstalador ({exe}): {e}")),
+    }
+}
+
 /// Desinstala pelo desinstalador oficial do programa, espera terminar e
 /// já procura o resíduo que sobrou. Devolve (mensagem, resíduos).
-fn uninstall_program(prog: &InstalledProgram) -> (String, Vec<Residue>) {
+fn uninstall_program(prog: &InstalledProgram, progress: &dyn Fn(String)) -> (String, Vec<Residue>) {
     if !cfg!(windows) {
         return ("Desinstalar só funciona no Windows.".into(), Vec::new());
     }
-    let command = if !prog.quiet_uninstall_string.is_empty() {
+    let quiet = !prog.quiet_uninstall_string.is_empty();
+    let command = if quiet {
         prog.quiet_uninstall_string.clone()
     } else {
         // MSI: /I vira /X (desinstalar) com interface passiva
@@ -1723,12 +2079,13 @@ fn uninstall_program(prog: &InstalledProgram) -> (String, Vec<Residue>) {
             Vec::new(),
         );
     }
-    // Roda via cmd esperando o desinstalador terminar de verdade.
-    let script = format!(
-        "$p=Start-Process cmd.exe -ArgumentList '/c',{} -Wait -PassThru -WindowStyle Normal; \"codigo=$($p.ExitCode)\"",
-        ps_quote(&command)
-    );
-    let result = run_ps(&script);
+    if quiet {
+        progress(format!(
+            "… desinstalando “{}” em silêncio, sem assistente e sem janela preta — aguarde",
+            prog.name
+        ));
+    }
+    let result = run_uninstaller(&command, quiet, progress);
     // Alguns desinstaladores se relançam e o pai sai antes: espera a
     // entrada sumir do registro por até 60s.
     for _ in 0..30 {
@@ -1738,24 +2095,37 @@ fn uninstall_program(prog: &InstalledProgram) -> (String, Vec<Residue>) {
         std::thread::sleep(Duration::from_secs(2));
     }
     let still_registered = run_cmd("reg", &["query", &prog.registry_key]).is_ok();
+    if still_registered {
+        // Não declarar sucesso nem oferecer limpeza de resíduo de programa
+        // que continua instalado.
+        let detail = match &result {
+            Ok(out) => format!(" O desinstalador terminou ({out}), mas"),
+            Err(e) => format!(" ({e}) E"),
+        };
+        return (
+            format!(
+                "⚠ Desinstalação de “{}” NÃO confirmada.{detail} a entrada continua no registro — pode ter sido cancelada no assistente ou ainda estar terminando. Confira na lista (Atualizar lista) antes de tentar de novo; nenhum resíduo foi listado.",
+                prog.name
+            ),
+            Vec::new(),
+        );
+    }
     let residues = scan_program_residues(prog);
     let mut msg = match result {
         Ok(out) => format!(
-            "Desinstalação de “{}” executada ({out}).{}",
-            prog.name,
-            if still_registered {
-                " A entrada ainda aparece no registro — pode ter sido cancelada no assistente ou ainda estar terminando."
-            } else {
-                " Entrada removida do registro."
-            }
+            "✓ “{}” desinstalado ({out}) e a entrada saiu do registro.",
+            prog.name
         ),
-        Err(e) => format!("✗ Falha ao desinstalar “{}”: {e}", prog.name),
+        Err(e) => format!(
+            "✓ “{}” saiu do registro, mas o desinstalador relatou: {e}",
+            prog.name
+        ),
     };
     if residues.is_empty() {
-        msg.push_str("\n🛡 Nenhum resíduo encontrado: desinstalação limpa.");
+        msg.push_str("\n🛡 Nenhum resíduo dele encontrado: desinstalação limpa.");
     } else {
         msg.push_str(&format!(
-            "\n⚠ Sobraram {} resíduo(s) — veja a lista abaixo e use “Limpar resíduos” para apagar sem deixar rastro.",
+            "\n⚠ Sobraram {} resíduo(s) dele — veja a lista abaixo e use “Limpar resíduos” para apagar sem deixar rastro.",
             residues.len()
         ));
     }
@@ -1795,8 +2165,10 @@ mod win {
         do_action, installed_programs, run_elevated_action,
         is_admin, is_modifying, mark_protected_cache, residue_needs_admin, run_ps,
         run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
-        uninstall_program, InstalledProgram, Residue,
+        folder_size_mb_capped, format_size_mb, ignore_residue_path, uninstall_program,
+        InstalledProgram, Residue,
     };
+    use std::path::PathBuf;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -2008,11 +2380,13 @@ mod win {
     const WM_APP_PROGRAMS: UINT = 0x8000 + 6;
     const WM_APP_RESIDUES: UINT = 0x8000 + 7;
     const WM_APP_UNINSTALL_DONE: UINT = 0x8000 + 8;
+    const WM_APP_PROGRAM_SIZE: UINT = 0x8000 + 9;
     const WM_CTLCOLORLISTBOX: UINT = 0x0134;
     const LBS_NOTIFY: u32 = 0x0001;
     const LB_ADDSTRING: UINT = 0x0180;
     const LB_RESETCONTENT: UINT = 0x0184;
     const LB_GETCURSEL: UINT = 0x0188;
+    const LB_SETHORIZONTALEXTENT: UINT = 0x0194;
     const PBM_SETPOS: UINT = 0x0402;
     const PBM_SETRANGE32: UINT = 0x0406;
     const PBM_SETBARCOLOR: UINT = 0x0409;
@@ -2031,6 +2405,7 @@ mod win {
     const WS_TABSTOP: u32 = 0x0001_0000;
     const WS_BORDER: u32 = 0x0080_0000;
     const WS_VSCROLL: u32 = 0x0020_0000;
+    const WS_HSCROLL: u32 = 0x0010_0000;
     const BS_OWNERDRAW: u32 = 0x0000_000B;
     const BS_GROUPBOX: u32 = 0x0000_0007;
     const ES_MULTILINE: u32 = 0x0004;
@@ -2154,6 +2529,7 @@ mod win {
         (1123, "residues_clean", "Limpar resíduos"),
         (1124, "residues_clean_all", "Limpar tudo, incl. órfãs"),
         (1125, "programs_filter", "Filtrar"),
+        (1128, "residues_ignore", "Ignorar selecionado (não é resíduo)"),
         (1130, "debloat_list", "Listar bloat instalado"),
         (1131, "debloat_remove", "Remover bloat seguro"),
         (1132, "telemetry_off", "Desligar telemetria/sugestões"),
@@ -2225,6 +2601,55 @@ mod win {
         }
     }
 
+    /// Trava listas e busca enquanto desinstala/escaneia: nada de trocar a
+    /// seleção no meio do processo (o Fortnite selecionado durante a
+    /// desinstalação do Copilot foi o sintoma).
+    fn set_lists_enabled(enabled: bool) {
+        for slot in [
+            &PROGRAMS_LIST_HWND,
+            &RESIDUES_LIST_HWND,
+            &PROGRAM_SEARCH_HWND,
+        ] {
+            let hwnd = slot.load(Ordering::SeqCst) as HWND;
+            if !hwnd.is_null() {
+                unsafe { EnableWindow(hwnd, if enabled { 1 } else { 0 }) };
+            }
+        }
+    }
+
+    /// Texto de detalhes do programa. Tamanho zerado no registro NÃO é
+    /// "0 MB": muito programa instalado não informa EstimatedSize. Nesse
+    /// caso o app mede a pasta em segundo plano e mostra o valor medido.
+    fn program_detail_text(prog: &InstalledProgram, measured: Option<Option<f64>>) -> String {
+        let size = if prog.size_mb > 0.0 {
+            format_size_mb(prog.size_mb)
+        } else {
+            match measured {
+                None => {
+                    if prog.install_location.is_empty() {
+                        "não informado pelo Windows".to_string()
+                    } else {
+                        "não informado pelo Windows — medindo a pasta…".to_string()
+                    }
+                }
+                Some(Some(mb)) => format!("{} (medido na pasta; o Windows não informou)", format_size_mb(mb)),
+                Some(None) => "não informado pelo Windows (pasta grande demais para medir rápido)".to_string(),
+            }
+        };
+        format!(
+            "{}\nVersão: {}\nFabricante: {}\nTamanho: {}\nPasta: {}",
+            prog.name,
+            if prog.version.is_empty() { "não informada" } else { &prog.version },
+            if prog.publisher.is_empty() { "não informado" } else { &prog.publisher },
+            size,
+            if prog.install_location.is_empty() {
+                "não informada"
+            } else {
+                &prog.install_location
+            }
+        )
+    }
+
     fn layout_for_size(client_w: i32, client_h: i32) {
         if client_w < 100 || client_h < 100 {
             return;
@@ -2275,7 +2700,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.4", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -2476,17 +2901,18 @@ mod win {
         control(parent, "STATIC", "Resíduos encontrados:", 0, 36, 510, 400, 22, 0, font);
         let residues = control(
             parent, "LISTBOX", "",
-            LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
+            LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
             36, 536, 560, 136, 1127, small,
         );
         RESIDUES_LIST_HWND.store(residues as usize, Ordering::SeqCst);
         button(parent, 1122, "Escanear resíduos", 612, 536, 364, font);
-        button(parent, 1123, "Limpar resíduos", 612, 580, 176, font);
-        button(parent, 1124, "Limpar tudo, incl. órfãs", 796, 580, 180, font);
+        button(parent, 1123, "Limpar resíduos", 612, 574, 176, font);
+        button(parent, 1124, "Limpar tudo, incl. órfãs", 796, 574, 180, font);
+        button(parent, 1128, "Ignorar selecionado (não é resíduo)", 612, 612, 364, font);
         control(
             parent, "STATIC",
-            "“Limpar resíduos” apaga o que é comprovadamente resto. Pasta órfã possível só sai no botão ao lado, depois de conferir a lista.",
-            0, 612, 624, 364, 48, 0, small,
+            "Clique num resíduo para ver o caminho inteiro. Órfã possível só sai no “Limpar tudo”, depois de conferir.",
+            0, 612, 650, 364, 36, 0, small,
         );
 
         // ---------------- Página 6: Debloat e drivers ----------------
@@ -2848,11 +3274,13 @@ mod win {
                     continue;
                 }
                 displayed.push(i);
-                let text = if prog.size_mb > 0.0 {
-                    format!("{}  ·  {}  ·  {:.0} MB", prog.name, prog.version, prog.size_mb)
-                } else {
-                    format!("{}  ·  {}", prog.name, prog.version)
-                };
+                let mut text = prog.name.clone();
+                if !prog.version.is_empty() {
+                    text.push_str(&format!("  ·  {}", prog.version));
+                }
+                if prog.size_mb > 0.0 {
+                    text.push_str(&format!("  ·  {}", format_size_mb(prog.size_mb)));
+                }
                 unsafe {
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&text).as_ptr() as LPARAM);
                 }
@@ -2896,10 +3324,17 @@ mod win {
                     );
                 }
             }
+            let mut widest = 0usize;
             for (_, label, _) in residues.iter() {
+                widest = widest.max(label.chars().count());
                 unsafe {
                     SendMessageW(list, LB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
                 }
+            }
+            // Barra horizontal: caminho inteiro alcançável, nunca cortado
+            // bem no nome do programa.
+            unsafe {
+                SendMessageW(list, LB_SETHORIZONTALEXTENT, widest * 7 + 24, 0);
             }
         }
     }
@@ -2969,19 +3404,47 @@ mod win {
                         if let Some(prog) = selected_program() {
                             let detail = PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
                             if !detail.is_null() {
-                                let text = format!(
-                                    "{}\nVersão: {}\nFabricante: {}\nTamanho: {:.0} MB\nPasta: {}",
-                                    prog.name,
-                                    prog.version,
-                                    prog.publisher,
-                                    prog.size_mb,
-                                    if prog.install_location.is_empty() {
-                                        "não informada"
-                                    } else {
-                                        &prog.install_location
-                                    }
-                                );
+                                let text = program_detail_text(&prog, None);
                                 SetWindowTextW(detail, wide(&text.replace('\n', "\r\n")).as_ptr());
+                            }
+                            if prog.size_mb <= 0.0 && !prog.install_location.is_empty() {
+                                // Windows não informou o tamanho: mede a
+                                // pasta em segundo plano, sem travar a tela.
+                                let main = MAIN_HWND.load(Ordering::SeqCst);
+                                let name = prog.name.clone();
+                                let location = prog.install_location.clone();
+                                std::thread::spawn(move || {
+                                    let measured = folder_size_mb_capped(
+                                        &PathBuf::from(&location),
+                                        60000,
+                                    );
+                                    let boxed = Box::into_raw(Box::new((name, measured)))
+                                        as LPARAM;
+                                    PostMessageW(main as HWND, WM_APP_PROGRAM_SIZE, 0, boxed);
+                                });
+                            }
+                        }
+                        return 0;
+                    }
+                    if id == 1127 {
+                        let list = RESIDUES_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                        let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        if sel >= 0 {
+                            if let Some((kind, label, target)) = RESIDUES
+                                .lock()
+                                .ok()
+                                .and_then(|r| r.get(sel as usize).cloned())
+                            {
+                                let detail = PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
+                                if !detail.is_null() {
+                                    let text = format!(
+                                        "Resíduo selecionado ({kind}):\n{label}\nAlvo: {target}"
+                                    );
+                                    SetWindowTextW(
+                                        detail,
+                                        wide(&text.replace('\n', "\r\n")).as_ptr(),
+                                    );
+                                }
                             }
                         }
                         return 0;
@@ -3048,13 +3511,25 @@ mod win {
                                     );
                                     if answer == IDYES {
                                         append_log(&format!(
-                                            "… desinstalando “{}” — se abrir assistente, conclua nele; o app espera terminar",
+                                            "… desinstalando “{}” — sem janela preta; se abrir o assistente do programa, conclua nele",
                                             prog.name
                                         ));
                                         set_action_buttons_enabled(false);
+                                        set_lists_enabled(false);
                                         let main = MAIN_HWND.load(Ordering::SeqCst);
                                         std::thread::spawn(move || {
-                                            let (message, residues) = uninstall_program(&prog);
+                                            let progress = |line: String| {
+                                                let boxed =
+                                                    Box::into_raw(Box::new(line)) as LPARAM;
+                                                PostMessageW(
+                                                    main as HWND,
+                                                    WM_APP_LOG,
+                                                    0,
+                                                    boxed,
+                                                );
+                                            };
+                                            let (message, residues) =
+                                                uninstall_program(&prog, &progress);
                                             let boxed = Box::into_raw(Box::new((message, residues)))
                                                 as LPARAM;
                                             PostMessageW(
@@ -3071,14 +3546,41 @@ mod win {
                                 None => append_log("Selecione um programa da lista primeiro."),
                             }
                         } else if *action == "residues_scan" {
-                            append_log("… escaneando resíduos de desinstalações antigas (entradas quebradas, atalhos, inicialização e pastas órfãs)");
+                            append_log("… escaneando resíduos de desinstalações antigas (entradas quebradas, atalhos, inicialização e pastas órfãs) — programa instalado não entra como órfã");
                             set_action_buttons_enabled(false);
+                            set_lists_enabled(false);
                             let main = MAIN_HWND.load(Ordering::SeqCst);
                             std::thread::spawn(move || {
                                 let residues = scan_general_residues();
                                 let boxed = Box::into_raw(Box::new(residues)) as LPARAM;
                                 PostMessageW(main as HWND, WM_APP_RESIDUES, 0, boxed);
                             });
+                        } else if *action == "residues_ignore" {
+                            let list = RESIDUES_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                            let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                            let item = if sel >= 0 {
+                                RESIDUES
+                                    .lock()
+                                    .ok()
+                                    .and_then(|r| r.get(sel as usize).cloned())
+                            } else {
+                                None
+                            };
+                            match item {
+                                Some((kind, _, target)) if kind == "orfa" => {
+                                    append_log(&ignore_residue_path(&target));
+                                    if let Ok(mut stored) = RESIDUES.lock() {
+                                        stored.retain(|(_, _, t)| t != &target);
+                                    }
+                                    fill_residues_list();
+                                }
+                                Some(_) => append_log(
+                                    "Só pasta órfã possível pode ser ignorada; resíduo comprovado sai no “Limpar resíduos”.",
+                                ),
+                                None => append_log(
+                                    "Selecione a pasta órfã na lista de resíduos primeiro.",
+                                ),
+                            }
                         } else if *action == "residues_clean" || *action == "residues_clean_all" {
                             let include_orphans = *action == "residues_clean_all";
                             let residues = RESIDUES
@@ -3088,15 +3590,35 @@ mod win {
                             if residues.is_empty() {
                                 append_log("Nenhum resíduo na lista. Escaneie ou desinstale algo por aqui primeiro.");
                             } else {
-                                let question = format!(
-                                    "Apagar {} resíduo(s) da lista{}?\n\nConfira a lista antes: pasta de programa desinstalado pode guardar configuração/save que você queira manter.",
-                                    residues.len(),
-                                    if include_orphans {
-                                        ", incluindo as pastas órfãs possíveis"
+                                let orphans: Vec<&Residue> = residues
+                                    .iter()
+                                    .filter(|(kind, _, _)| kind == "orfa")
+                                    .collect();
+                                let proven = residues.len() - orphans.len();
+                                let mut question = format!(
+                                    "Apagar {proven} resíduo(s) comprovado(s){}?\n\nConfira a lista antes: pasta de programa desinstalado pode guardar configuração/save que você queira manter.",
+                                    if include_orphans && !orphans.is_empty() {
+                                        format!(" e {} pasta(s) órfã(s) possível(is)", orphans.len())
+                                    } else if !orphans.is_empty() {
+                                        " (as pastas órfãs possíveis ficam)".to_string()
                                     } else {
-                                        " (pastas órfãs possíveis ficam)"
+                                        String::new()
                                     }
                                 );
+                                if include_orphans && !orphans.is_empty() {
+                                    question.push_str(
+                                        "\n\nPastas órfãs que serão apagadas (confira nome por nome — se alguma for de programa que você ainda usa, cancele e use “Ignorar selecionado”):",
+                                    );
+                                    for (_, _, target) in orphans.iter().take(12) {
+                                        question.push_str(&format!("\n• {target}"));
+                                    }
+                                    if orphans.len() > 12 {
+                                        question.push_str(&format!(
+                                            "\n• … e mais {}",
+                                            orphans.len() - 12
+                                        ));
+                                    }
+                                }
                                 let answer = MessageBoxW(
                                     hwnd,
                                     wide(&question).as_ptr(),
@@ -3378,6 +3900,7 @@ mod win {
                     }
                     fill_residues_list();
                     set_action_buttons_enabled(true);
+                    set_lists_enabled(true);
                     append_log(&format!(
                         "Escaneamento pronto: {count} resíduo(s) encontrado(s). Confira a lista na aba Desinstalar antes de limpar."
                     ));
@@ -3391,9 +3914,27 @@ mod win {
                     }
                     fill_residues_list();
                     set_action_buttons_enabled(true);
+                    set_lists_enabled(true);
                     append_log(&message);
                     load_programs();
                     refresh_diagnostic();
+                    0
+                }
+                WM_APP_PROGRAM_SIZE => {
+                    let (name, measured) =
+                        *Box::from_raw(l as *mut (String, Option<f64>));
+                    if let Some(prog) = selected_program() {
+                        if prog.name == name {
+                            let detail = PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
+                            if !detail.is_null() {
+                                let text = program_detail_text(&prog, Some(measured));
+                                SetWindowTextW(
+                                    detail,
+                                    wide(&text.replace('\n', "\r\n")).as_ptr(),
+                                );
+                            }
+                        }
+                    }
                     0
                 }
                 WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
@@ -3516,5 +4057,54 @@ fn main() {
         // Fora do Windows serve só para conferir a lógica; o app é para Windows.
         println!("Otimizador do Covil (Rust nativo) — aplicativo para Windows.");
         println!("{}", diagnostic());
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separa_desinstalador_com_aspas() {
+        let (exe, args) =
+            split_uninstall_command(r#""C:\Program Files\Claude\uninstall.exe" /S"#).unwrap();
+        assert_eq!(exe, r"C:\Program Files\Claude\uninstall.exe");
+        assert_eq!(args, "/S");
+    }
+
+    #[test]
+    fn separa_desinstalador_sem_aspas_com_espacos() {
+        let (exe, args) =
+            split_uninstall_command(r"C:\Program Files\App\unins000.exe /VERYSILENT").unwrap();
+        assert_eq!(exe, r"C:\Program Files\App\unins000.exe");
+        assert_eq!(args, "/VERYSILENT");
+    }
+
+    #[test]
+    fn separa_msi() {
+        let (exe, args) =
+            split_uninstall_command(r"MsiExec.exe /X{1234-ABCD} /passive").unwrap();
+        assert_eq!(exe, "MsiExec.exe");
+        assert_eq!(args, "/X{1234-ABCD} /passive");
+    }
+
+    #[test]
+    fn quebra_argumentos_com_aspas() {
+        assert_eq!(
+            split_windows_args(r#"/S /D=C:\Program Files\App"#),
+            vec!["/S", r"/D=C:\Program", r"Files\App"]
+        );
+        assert_eq!(
+            split_windows_args(r#"--uninstall "C:\Program Files\App""#),
+            vec!["--uninstall", r"C:\Program Files\App"]
+        );
+    }
+
+    #[test]
+    fn tamanho_legivel() {
+        assert_eq!(format_size_mb(0.1), "0,1 MB");
+        assert_eq!(format_size_mb(850.0), "850 MB");
+        assert_eq!(format_size_mb(2048.0), "2,0 GB");
     }
 }
