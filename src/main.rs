@@ -292,7 +292,29 @@ if(Test-Path $edgeExe){
   if(-not (Test-Path $edgeExe)){ $lines+='Pasta do navegador Edge removida à força.' }
 }
 if(Test-Path $edgeExe){
-  # Arquivo em uso não apaga com o Windows aberto: agenda a remoção
+  # Sem reiniciar: renomear a pasta costuma funcionar mesmo com arquivo
+  # em uso. O Edge some do caminho oficial na hora; a pasta renomeada
+  # é apagada no próximo logon pela tarefa, sem travar ninguém.
+  $renomeada="$edgeDir\Application.removido-covil"
+  if(Test-Path $renomeada){ $renomeada="$edgeDir\Application.removido-covil-$(Get-Date -Format yyyyMMddHHmmss)" }
+  Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue
+  Rename-Item $edgeApp $renomeada -ErrorAction SilentlyContinue
+  if(-not (Test-Path $edgeExe)){
+    Remove-Item 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue
+    $cmd="Remove-Item '$renomeada' -Recurse -Force -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'CovilLimparEdge' -Confirm:`$false -ErrorAction SilentlyContinue"
+    $action=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -Command `"$cmd`""
+    $trigger=New-ScheduledTaskTrigger -AtLogOn
+    $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
+    Register-ScheduledTask -TaskName 'CovilLimparEdge' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+    Unregister-ScheduledTask -TaskName 'CovilRemoverEdge' -Confirm:$false -ErrorAction SilentlyContinue
+    $lines+="Resultado: Microsoft Edge removido SEM reiniciar. A pasta foi renomeada para '$renomeada' e será apagada sozinha no próximo logon (só libera o espaço depois; o navegador já não existe)."
+    $lines+='Confira na aba Desinstalar (Atualizar lista): o Edge não está mais lá.'
+    $lines -join "`n"
+    return
+  }
+  # Nem renomear deu: aí sim, remoção no próximo logon.
+
   # para o próximo logon, como SYSTEM, antes de qualquer programa
   # segurar a pasta. A tarefa se apaga sozinha depois de rodar.
   $cmd="Stop-Service edgeupdate,edgeupdatem -Force -ErrorAction SilentlyContinue; Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue; takeown.exe /f '$edgeApp' /r /d y | Out-Null; icacls.exe '$edgeApp' /grant '*S-1-5-32-544:F' /t /q | Out-Null; Remove-Item '$edgeApp' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'CovilRemoverEdge' -Confirm:`$false -ErrorAction SilentlyContinue"
@@ -3115,7 +3137,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.6.2", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.6.3", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
