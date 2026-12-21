@@ -226,14 +226,14 @@ $lines -join "`n"
 }
 
 const DEBLOAT_LIST_PS: &str = r#"
-$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','*CandyCrush*','*Disney*','*Spotify*','*TikTok*','*Facebook*','*Twitter*','*Netflix*','*Solitaire*')
+$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','Microsoft.549981C3F5F10','Microsoft.YourPhone','Microsoft.MixedReality.Portal','MicrosoftWindows.Client.WebExperience','*CandyCrush*','*Disney*','*Solitaire*')
 $achados=@()
 foreach($p in $padroes){ $achados+=Get-AppxPackage -Name $p -ErrorAction SilentlyContinue }
 $achados | Sort-Object Name -Unique | ForEach-Object { "• $($_.Name)" }
 "#;
 
 const DEBLOAT_REMOVE_PS: &str = r#"
-$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','*CandyCrush*','*Disney*','*Spotify*','*TikTok*','*Facebook*','*Twitter*','*Netflix*','*Solitaire*')
+$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','Microsoft.549981C3F5F10','Microsoft.YourPhone','Microsoft.MixedReality.Portal','MicrosoftWindows.Client.WebExperience','*CandyCrush*','*Disney*','*Solitaire*')
 $removidos=@(); $falhas=@()
 foreach($p in $padroes){
   Get-AppxPackage -Name $p -ErrorAction SilentlyContinue | ForEach-Object {
@@ -247,6 +247,27 @@ if($falhas){ $lines+="Não deu para remover: $($falhas -join ', ')" }
 if(-not $removidos -and -not $falhas){ $lines+='Nada da lista segura estava instalado.' }
 $lines+='Xbox, Game Bar, Loja, Terminal, Fotos e Calculadora foram preservados de propósito. Tudo removido pode voltar pela Microsoft Store.'
 $lines -join "`n"
+"#;
+
+/// Remoção do Microsoft Edge pelo desinstalador oficial dele.
+/// O WebView2 (EdgeWebView) é outro componente, usado por programas
+/// como Teams/Outlook novo, e fica de propósito.
+const EDGE_REMOVE_PS: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+$edgeExe="${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+if(-not (Test-Path $edgeExe)){ 'O Microsoft Edge já não está instalado neste PC.'; exit }
+$setup=Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\*\Installer\setup.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+if(-not $setup){ 'Não achei o desinstalador oficial do Edge (setup.exe). Nada foi removido.'; exit }
+Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue
+$p=Start-Process $setup.FullName -ArgumentList '--uninstall','--system-level','--verbose-logging','--force-uninstall' -Wait -PassThru
+Start-Sleep -Seconds 3
+if(Test-Path $edgeExe){
+  "O desinstalador do Edge rodou (código $($p.ExitCode)), mas o msedge.exe continua no disco. Pode ser bloqueio da Microsoft nesta versão do Windows — nada foi forçado além do caminho oficial."
+} else {
+  'Microsoft Edge removido pelo desinstalador oficial.'
+  'O WebView2 foi preservado de propósito: programas como Teams e Outlook novo dependem dele.'
+  'Se o Windows Update trouxer o Edge de volta numa atualização grande, é só remover de novo aqui. Para reinstalar por vontade própria: microsoft.com/edge.'
+}
 "#;
 
 const TEMPERATURES_PS: &str = r#"
@@ -711,6 +732,10 @@ Start-Service wuauserv
             Ok(out) => format!("Debloat aplicado:\n{out}"),
             Err(e) => fail("Debloat", &e),
         },
+        "edge_remove" => match run_ps(EDGE_REMOVE_PS) {
+            Ok(out) => format!("Remoção do Edge:\n{out}"),
+            Err(e) => fail("Edge", &e),
+        },
         "telemetry_off" => {
             let mut errors = Vec::new();
             let settings: &[(&str, &str, u32)] = &[
@@ -974,6 +999,7 @@ fn is_modifying(id: &str) -> bool {
             | "dns_auto"
             | "clean_deep"
             | "debloat_remove"
+            | "edge_remove"
             | "telemetry_off"
             | "winget_upgrade_all"
     )
@@ -2443,7 +2469,8 @@ fn confirm_text(id: &str) -> Option<&'static str> {
         "dns_cloudflare" => Some("Trocar o DNS da rede ativa para Cloudflare (1.1.1.1)?\nPrecisa de administrador. Dá para voltar ao automático aqui mesmo."),
         "dns_auto" => Some("Voltar o DNS da rede ativa para o automático?\nPrecisa de administrador."),
         "clean_deep" => Some("Limpeza profunda agora?\nTemporários, Lixeira, miniaturas, Delivery Optimization e cache do Windows Update. O serviço do Update é parado e reiniciado no processo."),
-        "debloat_remove" => Some("Remover o bloatware pré-instalado da lista segura?\nNotícias, clima, Clipchamp, Teams pessoal, Copilot, Solitaire, Spotify/TikTok/etc. de fábrica. Xbox, Game Bar, Loja e utilitários ficam. Tudo pode voltar pela Microsoft Store."),
+        "debloat_remove" => Some("Remover o bloatware pré-instalado da lista segura?\nNotícias, clima, Clipchamp, Teams pessoal, Copilot, Cortana, Widgets, Solitaire e joguinhos de fábrica. Xbox, Game Bar, Loja, Spotify e utilitários ficam. Tudo pode voltar pela Microsoft Store."),
+        "edge_remove" => Some("Remover o Microsoft Edge deste PC?\n\nUse só se você já tem outro navegador (Chrome, Firefox...) como principal. O WebView2 fica, porque outros programas dependem dele.\n\nO Windows Update pode trazer o Edge de volta numa atualização grande; dá para reinstalar quando quiser em microsoft.com/edge."),
         "winget_upgrade_all" => Some("Atualizar TODOS os aplicativos pelo winget agora?\nPode demorar e alguns programas vão fechar/reabrir durante a atualização. Salve seu trabalho antes."),
         _ => None,
     }
@@ -2837,6 +2864,7 @@ mod win {
         (1135, "winget_upgrade_all", "Atualizar todos os apps"),
         (1136, "windows_update_scan", "Buscar Windows Update"),
         (1137, "temperatures", "🌡 Medir temperaturas"),
+        (1138, "edge_remove", "Remover Microsoft Edge"),
     ];
 
     unsafe fn make_font(size: i32, bold: bool) -> HFONT {
@@ -3037,7 +3065,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.9", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.6.0", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -3256,12 +3284,13 @@ mod win {
         BUILD_PAGE.store(6, Ordering::SeqCst);
 
         group(parent, " Debloat — tirar o que veio de fábrica e ninguém pediu ", 20, 252, 980, 150, font);
-        button(parent, 1130, "Listar bloat instalado", 36, 286, 300, font);
-        button(parent, 1131, "Remover bloat seguro", 346, 286, 300, font);
-        button(parent, 1132, "Desligar telemetria/sugestões", 656, 286, 300, font);
+        button(parent, 1130, "Listar bloat instalado", 36, 286, 232, font);
+        button(parent, 1131, "Remover bloat seguro", 278, 286, 232, font);
+        button(parent, 1132, "Telemetria/sugestões off", 520, 286, 232, font);
+        button(parent, 1138, "Remover Microsoft Edge", 762, 286, 202, font);
         control(
             parent, "STATIC",
-            "Lista segura: Notícias, Clima, Clipchamp, Teams pessoal, Copilot, Solitaire, Spotify/TikTok/etc. de fábrica. Xbox, Game Bar, Loja, Terminal, Fotos e Calculadora ficam. Tudo pode voltar pela Microsoft Store.",
+            "Lista segura: Notícias, Clima, Clipchamp, Teams pessoal, Copilot, Cortana, Widgets, Solitaire e joguinhos de fábrica. Xbox, Game Bar, Loja, Spotify, Terminal, Fotos e Calculadora ficam. Edge é botão separado, com confirmação própria, e o WebView2 fica. Tudo pode voltar pela Microsoft Store.",
             0, 36, 330, 940, 52, 0, small,
         );
 
