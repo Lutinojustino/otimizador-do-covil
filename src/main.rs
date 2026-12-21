@@ -62,6 +62,14 @@ fn spawn_tool(program: &str, args: &[&str]) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Esta ação só funciona no Windows.".into());
     }
+    if program.to_lowercase().ends_with(".msc") {
+        return Command::new("mmc.exe")
+            .arg(program)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Não consegui abrir {program}: {e}"));
+    }
     Command::new(program)
         .args(args)
         .spawn()
@@ -1885,6 +1893,7 @@ mod win {
         fn LoadCursorW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
         fn LoadIconW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
         fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: BOOL) -> BOOL;
+        fn GetWindowTextLengthW(hwnd: HWND) -> i32;
         fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: BOOL) -> BOOL;
         fn FillRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
         fn FrameRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
@@ -2220,6 +2229,7 @@ mod win {
         }
         let sx = client_w as f64 / 1020.0;
         let sy = client_h as f64 / 840.0;
+        let main = MAIN_HWND.load(Ordering::SeqCst) as HWND;
         if let Ok(rects) = CONTROL_RECTS.lock() {
             for (hwnd, x, y, w, h) in rects.iter() {
                 unsafe {
@@ -2232,6 +2242,11 @@ mod win {
                         1,
                     );
                 }
+            }
+        }
+        if !main.is_null() {
+            unsafe {
+                InvalidateRect(main, std::ptr::null(), 1);
             }
         }
     }
@@ -2545,14 +2560,18 @@ mod win {
             if first {
                 SetWindowTextW(hwnd, wide(&normalized).as_ptr());
             } else {
-                // Acrescenta no fim sem redesenhar o texto inteiro:
-                // era isso que sobrepunha as linhas no registro.
-                SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
+                let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+                SendMessageW(hwnd, EM_SETSEL, len, len as LPARAM);
                 let chunk = format!("\r\n{normalized}");
                 SendMessageW(hwnd, EM_REPLACESEL, 0, wide(&chunk).as_ptr() as LPARAM);
             }
-            SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
+            let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+            SendMessageW(hwnd, EM_SETSEL, len, len as LPARAM);
             SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+            // Repaint completo: sem isso sobra "fantasma" da linha anterior
+            // sobreposta no registro (visto nos prints).
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+            UpdateWindow(hwnd);
         }
     }
 
