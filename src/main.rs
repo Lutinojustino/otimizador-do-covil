@@ -1184,6 +1184,7 @@ fn save_measured_size(name: &str, location: &str, mb: Option<f64>) {
 /// Pasta provável do programa para medir tamanho, quando o registro não
 /// traz InstallLocation: pasta do ícone de exibição ou do desinstalador.
 fn derive_size_location(
+    name: &str,
     install_location: &str,
     display_icon: &str,
     uninstall_string: &str,
@@ -1214,6 +1215,34 @@ fn derive_size_location(
         {
             if let Some(parent) = PathBuf::from(&exe).parent() {
                 return parent.to_string_lossy().into();
+            }
+        }
+    }
+    // Último recurso: pasta com o nome exato do programa nos lugares
+    // padrão de instalação. Caso real: Microsoft Update Health Tools
+    // não registra pasta nem ícone útil, mas vive em
+    // C:\Program Files\Microsoft Update Health Tools. Só aceita se a
+    // pasta existir de verdade; é só para medir, nunca para apagar.
+    let clean_name = name.trim();
+    if !clean_name.is_empty()
+        && !clean_name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        let bases: Vec<PathBuf> = [
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+            std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+            std::env::var_os("LOCALAPPDATA")
+                .map(|v| PathBuf::from(v).join("Programs")),
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            std::env::var_os("ProgramData").map(PathBuf::from),
+            std::env::var_os("APPDATA").map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for base in bases {
+            let candidate = base.join(clean_name);
+            if candidate.is_dir() {
+                return candidate.to_string_lossy().into();
             }
         }
     }
@@ -1261,7 +1290,7 @@ Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemCompone
                 let uninstall_string: String = f[5].trim().into();
                 let display_icon = if f.len() > 8 { f[8].trim() } else { "" };
                 let size_location =
-                    derive_size_location(&install_location, display_icon, &uninstall_string);
+                    derive_size_location(&name, &install_location, display_icon, &uninstall_string);
                 let declared_size_mb: f64 =
                     f[3].trim().replace(',', ".").parse().unwrap_or(0.0);
                 let mut size_mb = declared_size_mb;
@@ -2884,7 +2913,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.6", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.7", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
