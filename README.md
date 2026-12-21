@@ -32,16 +32,13 @@ Janela **redimensionável e maximizável**: o layout acompanha o tamanho,
 com mínimo de 920×780. A nota de saúde mostra os motivos com o desconto de
 cada um, no registro e na aba Monitor.
 
-## Como instalar
+## Como usar
 
-1. Rode `OtimizadorDoCovil-Instalador.exe`.
-2. Ele instala em `C:\Program Files\OtimizadorDoCovil`, cria atalho no
-   Menu Iniciar e desinstalador em Configurações → Aplicativos.
+1. Baixe o zip da versão mais recente em
+   [Releases](https://github.com/Lutinojustino/otimizador-do-covil/releases).
+2. Extraia e abra o `OtimizadorDoCovil.exe` — é portátil, não instala nada.
 3. Se o SmartScreen avisar (app sem assinatura paga):
    **Mais informações → Executar assim mesmo**.
-
-Quem preferir não instalar pode usar o `OtimizadorDoCovil.exe` portátil
-que vai junto no zip: dois cliques e abre a janela, sem navegador.
 
 ## Proteção automática ao abrir
 
@@ -102,7 +99,7 @@ extra antes de qualquer ação que mexe no sistema.
   (zona térmica, GPU NVIDIA via nvidia-smi, uso de GPU, temperatura de
   disco; sensor que o Windows não expõe é dito, não inventado).
 - **Ícone próprio** do Lutino (mago + gato preto + círculo mágico dourado)
-  no executável, no instalador, nos atalhos e na barra de tarefas.
+  no executável e na barra de tarefas.
 
 Antes da primeira alteração, o estado anterior é salvo em
 `%LOCALAPPDATA%\OtimizadorDoCovil\backup-otimizador.json`.
@@ -114,7 +111,7 @@ registro”, não promete ganho de FPS e não instala nada além dele mesmo.
 
 ## Código-fonte e compilação
 
-Fonte completo em `codigo-fonte/` (um único `src/main.rs`, sem crates
+Fonte completo neste repositório (um único `src/main.rs`, sem crates
 externas). Compilar para Windows:
 
 ```
