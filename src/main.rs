@@ -1097,11 +1097,123 @@ struct InstalledProgram {
     name: String,
     version: String,
     publisher: String,
+    /// 0 = o Windows não informou (EstimatedSize vazio, comum em jogo da
+    /// Steam/Epic). Nunca mostrar como "0 MB".
     size_mb: f64,
+    /// Tamanho veio de medição da pasta, não do registro.
+    size_from_folder: bool,
+    /// Já tentou medir (ou veio do cache): não medir de novo à toa.
+    size_checked: bool,
     install_location: String,
+    /// Pasta para medir o tamanho quando InstallLocation vem vazio
+    /// (derivada do ícone/desinstalador). Só para medir, nunca para apagar.
+    size_location: String,
     uninstall_string: String,
     quiet_uninstall_string: String,
     registry_key: String,
+}
+
+/// Cache dos tamanhos medidos na pasta, para a lista já abrir completa nas
+/// próximas vezes sem medir 84 pastas de novo. Vale 7 dias.
+fn measured_sizes_cache() -> Vec<(String, String, f64, u64)> {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let file = PathBuf::from(base)
+        .join("OtimizadorDoCovil")
+        .join("tamanhos-medidos.txt");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::read_to_string(file)
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 4 {
+                        return None;
+                    }
+                    let mb: f64 = f[2].parse().ok()?;
+                    let when: u64 = f[3].parse().ok()?;
+                    if now.saturating_sub(when) > 7 * 24 * 3600 {
+                        return None;
+                    }
+                    Some((f[0].to_string(), f[1].to_string(), mb, when))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_measured_size(name: &str, location: &str, mb: Option<f64>) {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(base).join("OtimizadorDoCovil");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("tamanhos-medidos.txt");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut lines: Vec<String> = std::fs::read_to_string(&file)
+        .map(|text| {
+            text.lines()
+                .filter(|line| {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    !(f.len() == 4 && f[0] == name && f[1] == location)
+                })
+                .map(|l| l.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    // -1 = tentou medir e não deu (pasta gigante/inexistente): não repetir
+    // a medição a cada abertura.
+    lines.push(format!(
+        "{name}\t{location}\t{}\t{now}",
+        mb.unwrap_or(-1.0)
+    ));
+    let _ = std::fs::write(&file, lines.join("\n"));
+}
+
+/// Pasta provável do programa para medir tamanho, quando o registro não
+/// traz InstallLocation: pasta do ícone de exibição ou do desinstalador.
+fn derive_size_location(
+    install_location: &str,
+    display_icon: &str,
+    uninstall_string: &str,
+) -> String {
+    if !install_location.trim().is_empty() {
+        return install_location.trim().to_string();
+    }
+    let icon = display_icon
+        .trim()
+        .trim_matches('"')
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if icon.contains(":\\") {
+        if let Some(parent) = PathBuf::from(icon).parent() {
+            return parent.to_string_lossy().into();
+        }
+    }
+    if let Some((exe, _)) = split_uninstall_command(uninstall_string) {
+        let exe_lower = exe.to_lowercase();
+        // Steam/msiexec são lançadores compartilhados: a pasta deles não é
+        // a pasta do jogo/programa.
+        if exe.contains(":\\")
+            && !exe_lower.ends_with("steam.exe")
+            && !exe_lower.contains("msiexec")
+        {
+            if let Some(parent) = PathBuf::from(&exe).parent() {
+                return parent.to_string_lossy().into();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Resíduo encontrado: (tipo, descrição, alvo)
@@ -1127,10 +1239,11 @@ Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemCompone
       $vistos[$chave]=$true
       $reg=$_.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::',''
       $tam=if($_.EstimatedSize){[math]::Round($_.EstimatedSize/1024,1)}else{0}
-      @($_.DisplayName,$_.DisplayVersion,$_.Publisher,$tam,$_.InstallLocation,$_.UninstallString,$_.QuietUninstallString,$reg) -join "`t"
+      @($_.DisplayName,$_.DisplayVersion,$_.Publisher,$tam,$_.InstallLocation,$_.UninstallString,$_.QuietUninstallString,$reg,$_.DisplayIcon) -join "`t"
     }
   }
 "#;
+    let cache = measured_sizes_cache();
     match run_ps(script) {
         Ok(out) => out
             .lines()
@@ -1139,13 +1252,38 @@ Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemCompone
                 if f.len() < 8 || f[0].trim().is_empty() {
                     return None;
                 }
+                let name: String = f[0].trim().into();
+                let install_location: String = f[4].trim().into();
+                let uninstall_string: String = f[5].trim().into();
+                let display_icon = if f.len() > 8 { f[8].trim() } else { "" };
+                let size_location =
+                    derive_size_location(&install_location, display_icon, &uninstall_string);
+                let mut size_mb: f64 =
+                    f[3].trim().replace(',', ".").parse().unwrap_or(0.0);
+                let mut size_from_folder = false;
+                let mut size_checked = size_mb > 0.0;
+                if size_mb <= 0.0 {
+                    if let Some((_, _, cached_mb, _)) = cache
+                        .iter()
+                        .find(|(n, loc, _, _)| n == &name && loc == &size_location)
+                    {
+                        size_checked = true;
+                        if *cached_mb > 0.0 {
+                            size_mb = *cached_mb;
+                            size_from_folder = true;
+                        }
+                    }
+                }
                 Some(InstalledProgram {
-                    name: f[0].trim().into(),
+                    name,
                     version: f[1].trim().into(),
                     publisher: f[2].trim().into(),
-                    size_mb: f[3].trim().replace(',', ".").parse().unwrap_or(0.0),
-                    install_location: f[4].trim().into(),
-                    uninstall_string: f[5].trim().into(),
+                    size_mb,
+                    size_from_folder,
+                    size_checked,
+                    install_location,
+                    size_location,
+                    uninstall_string,
                     quiet_uninstall_string: f[6].trim().into(),
                     registry_key: f[7].trim().into(),
                 })
@@ -2165,7 +2303,8 @@ mod win {
         do_action, installed_programs, run_elevated_action,
         is_admin, is_modifying, mark_protected_cache, residue_needs_admin, run_ps,
         run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
-        folder_size_mb_capped, format_size_mb, ignore_residue_path, uninstall_program,
+        folder_size_mb_capped, format_size_mb, ignore_residue_path, save_measured_size,
+        uninstall_program,
         InstalledProgram, Residue,
     };
     use std::path::PathBuf;
@@ -2387,6 +2526,9 @@ mod win {
     const LB_RESETCONTENT: UINT = 0x0184;
     const LB_GETCURSEL: UINT = 0x0188;
     const LB_SETHORIZONTALEXTENT: UINT = 0x0194;
+    const LB_INSERTSTRING: UINT = 0x0181;
+    const LB_DELETESTRING: UINT = 0x0182;
+    const LB_SETCURSEL: UINT = 0x0186;
     const PBM_SETPOS: UINT = 0x0402;
     const PBM_SETRANGE32: UINT = 0x0406;
     const PBM_SETBARCOLOR: UINT = 0x0409;
@@ -2622,11 +2764,21 @@ mod win {
     /// caso o app mede a pasta em segundo plano e mostra o valor medido.
     fn program_detail_text(prog: &InstalledProgram, measured: Option<Option<f64>>) -> String {
         let size = if prog.size_mb > 0.0 {
-            format_size_mb(prog.size_mb)
+            if prog.size_from_folder {
+                format!(
+                    "{} (medido na pasta; o Windows não informou)",
+                    format_size_mb(prog.size_mb)
+                )
+            } else {
+                format_size_mb(prog.size_mb)
+            }
         } else {
             match measured {
                 None => {
-                    if prog.install_location.is_empty() {
+                    if prog.size_checked {
+                        "não informado pelo Windows (pasta grande demais para medir rápido)"
+                            .to_string()
+                    } else if prog.size_location.is_empty() {
                         "não informado pelo Windows".to_string()
                     } else {
                         "não informado pelo Windows — medindo a pasta…".to_string()
@@ -2642,12 +2794,32 @@ mod win {
             if prog.version.is_empty() { "não informada" } else { &prog.version },
             if prog.publisher.is_empty() { "não informado" } else { &prog.publisher },
             size,
-            if prog.install_location.is_empty() {
-                "não informada"
-            } else {
+            if !prog.install_location.is_empty() {
                 &prog.install_location
+            } else if !prog.size_location.is_empty() {
+                &prog.size_location
+            } else {
+                "não informada"
             }
         )
+    }
+
+    /// Linha do programa na lista. Programa sem tamanho no registro não
+    /// fica em branco nem "0 MB": mostra medindo/não informado até a
+    /// medição da pasta preencher o valor real.
+    fn program_list_text(prog: &InstalledProgram) -> String {
+        let mut text = prog.name.clone();
+        if !prog.version.is_empty() {
+            text.push_str(&format!("  ·  {}", prog.version));
+        }
+        if prog.size_mb > 0.0 {
+            text.push_str(&format!("  ·  {}", format_size_mb(prog.size_mb)));
+        } else if prog.size_checked || prog.size_location.is_empty() {
+            text.push_str("  ·  tamanho não informado");
+        } else {
+            text.push_str("  ·  medindo tamanho…");
+        }
+        text
     }
 
     fn layout_for_size(client_w: i32, client_h: i32) {
@@ -2700,7 +2872,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.4", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.5", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -3248,9 +3420,31 @@ mod win {
         let main = MAIN_HWND.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let programs = installed_programs();
+            // Quem veio zerado do registro (Steam/Epic e afins) é medido
+            // na pasta em segundo plano, um a um, e a lista vai se
+            // preenchendo sem travar a tela. Resultado fica em cache.
+            let to_measure: Vec<(String, String)> = programs
+                .iter()
+                .filter(|prog| {
+                    prog.size_mb <= 0.0
+                        && !prog.size_checked
+                        && !prog.size_location.is_empty()
+                })
+                .map(|prog| (prog.name.clone(), prog.size_location.clone()))
+                .collect();
             let boxed = Box::into_raw(Box::new(programs)) as LPARAM;
             unsafe {
                 PostMessageW(main as HWND, WM_APP_PROGRAMS, 0, boxed);
+            }
+            for (name, location) in to_measure {
+                let measured =
+                    folder_size_mb_capped(&PathBuf::from(&location), 60000);
+                save_measured_size(&name, &location, measured);
+                let boxed =
+                    Box::into_raw(Box::new((name, location, measured))) as LPARAM;
+                unsafe {
+                    PostMessageW(main as HWND, WM_APP_PROGRAM_SIZE, 0, boxed);
+                }
             }
         });
     }
@@ -3274,13 +3468,7 @@ mod win {
                     continue;
                 }
                 displayed.push(i);
-                let mut text = prog.name.clone();
-                if !prog.version.is_empty() {
-                    text.push_str(&format!("  ·  {}", prog.version));
-                }
-                if prog.size_mb > 0.0 {
-                    text.push_str(&format!("  ·  {}", format_size_mb(prog.size_mb)));
-                }
+                let text = program_list_text(prog);
                 unsafe {
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&text).as_ptr() as LPARAM);
                 }
@@ -3407,19 +3595,24 @@ mod win {
                                 let text = program_detail_text(&prog, None);
                                 SetWindowTextW(detail, wide(&text.replace('\n', "\r\n")).as_ptr());
                             }
-                            if prog.size_mb <= 0.0 && !prog.install_location.is_empty() {
+                            if prog.size_mb <= 0.0
+                                && !prog.size_checked
+                                && !prog.size_location.is_empty()
+                            {
                                 // Windows não informou o tamanho: mede a
                                 // pasta em segundo plano, sem travar a tela.
                                 let main = MAIN_HWND.load(Ordering::SeqCst);
                                 let name = prog.name.clone();
-                                let location = prog.install_location.clone();
+                                let location = prog.size_location.clone();
                                 std::thread::spawn(move || {
                                     let measured = folder_size_mb_capped(
                                         &PathBuf::from(&location),
                                         60000,
                                     );
-                                    let boxed = Box::into_raw(Box::new((name, measured)))
-                                        as LPARAM;
+                                    save_measured_size(&name, &location, measured);
+                                    let boxed = Box::into_raw(Box::new((
+                                        name, location, measured,
+                                    ))) as LPARAM;
                                     PostMessageW(main as HWND, WM_APP_PROGRAM_SIZE, 0, boxed);
                                 });
                             }
@@ -3921,17 +4114,62 @@ mod win {
                     0
                 }
                 WM_APP_PROGRAM_SIZE => {
-                    let (name, measured) =
-                        *Box::from_raw(l as *mut (String, Option<f64>));
-                    if let Some(prog) = selected_program() {
-                        if prog.name == name {
-                            let detail = PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
-                            if !detail.is_null() {
-                                let text = program_detail_text(&prog, Some(measured));
-                                SetWindowTextW(
-                                    detail,
-                                    wide(&text.replace('\n', "\r\n")).as_ptr(),
+                    let (name, location, measured) =
+                        *Box::from_raw(l as *mut (String, String, Option<f64>));
+                    // Atualiza o programa guardado e a linha dele na lista,
+                    // sem refazer a lista (não perde filtro nem seleção).
+                    let mut updated: Option<(usize, InstalledProgram)> = None;
+                    if let Ok(mut programs) = PROGRAMS.lock() {
+                        if let Some((index, prog)) = programs.iter_mut().enumerate().find(
+                            |(_, prog)| {
+                                prog.name == name && prog.size_location == location
+                            },
+                        ) {
+                            prog.size_checked = true;
+                            if let Some(mb) = measured {
+                                if mb > 0.0 {
+                                    prog.size_mb = mb;
+                                    prog.size_from_folder = true;
+                                }
+                            }
+                            updated = Some((index, prog.clone()));
+                        }
+                    }
+                    if let Some((index, prog)) = updated {
+                        let list = PROGRAMS_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                        if !list.is_null() {
+                            let displayed_index = DISPLAYED_PROGRAMS
+                                .lock()
+                                .ok()
+                                .and_then(|d| d.iter().position(|i| *i == index));
+                            if let Some(pos) = displayed_index {
+                                let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                                SendMessageW(list, LB_DELETESTRING, pos, 0);
+                                SendMessageW(
+                                    list,
+                                    LB_INSERTSTRING,
+                                    pos,
+                                    wide(&program_list_text(&prog)).as_ptr() as LPARAM,
                                 );
+                                if sel >= 0 {
+                                    SendMessageW(list, LB_SETCURSEL, sel as usize, 0);
+                                }
+                            }
+                        }
+                        if let Some(selected) = selected_program() {
+                            if selected.name == name
+                                && selected.size_location == location
+                            {
+                                let detail =
+                                    PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
+                                if !detail.is_null() {
+                                    let text =
+                                        program_detail_text(&selected, Some(measured));
+                                    SetWindowTextW(
+                                        detail,
+                                        wide(&text.replace('\n', "\r\n")).as_ptr(),
+                                    );
+                                }
                             }
                         }
                     }
