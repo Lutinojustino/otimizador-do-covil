@@ -544,17 +544,17 @@ $game=(Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar').AutoGameModeEnabled
 $dvr=(Get-ItemProperty 'HKCU:\System\GameConfigStore').GameDVR_Enabled
 $mouse=(Get-ItemProperty 'HKCU:\Control Panel\Mouse').MouseSpeed
 $score=100; $rec=@()
-if($diskFreePct -lt 15){$score-=25; $rec+="Disco C: com só $diskFreePct% livre — limpe temporários/Lixeira e arquivos grandes."}
-elseif($diskFreePct -lt 25){$score-=10; $rec+="Disco C: com $diskFreePct% livre — vale liberar espaço."}
-if($tempMB -gt 1000){$score-=10; $rec+="$tempMB MB de temporários — limpe."}
-elseif($tempMB -gt 500){$score-=5; $rec+="$tempMB MB de temporários — vale limpar."}
-if($startup -gt 20){$score-=15; $rec+="$startup programas na inicialização — desative os desnecessários na aba Inicialização."}
-elseif($startup -gt 10){$score-=8; $rec+="$startup programas na inicialização — revise a lista."}
-if($up -gt 72){$score-=10; $rec+="PC ligado há $up h sem reiniciar — reinicie de verdade."}
-if($ramFreePct -lt 15){$score-=10; $rec+="Só $ramFreePct% de RAM livre agora — veja Processos que mais pesam."}
-if($game -ne 1){$score-=5; $rec+="Modo de Jogo desligado — ligue em Desempenho."}
-if($dvr -ne 0){$score-=8; $rec+="Gravação em segundo plano ligada — desligue em Sistema e extras."}
-if($mouse -ne '0'){$score-=5; $rec+="Aceleração do mouse ligada — desligue para mira 1:1."}
+if($diskFreePct -lt 15){$score-=25; $rec+="Disco C: com só $diskFreePct% livre (-25) — limpe temporários/Lixeira e arquivos grandes."}
+elseif($diskFreePct -lt 25){$score-=10; $rec+="Disco C: com $diskFreePct% livre (-10) — vale liberar espaço."}
+if($tempMB -gt 1000){$score-=10; $rec+="$tempMB MB de temporários (-10) — limpe."}
+elseif($tempMB -gt 500){$score-=5; $rec+="$tempMB MB de temporários (-5) — vale limpar."}
+if($startup -gt 20){$score-=15; $rec+="$startup programas na inicialização (-15) — desative os desnecessários na aba Inicialização."}
+elseif($startup -gt 10){$score-=8; $rec+="$startup programas na inicialização (-8) — revise a lista."}
+if($up -gt 72){$score-=10; $rec+="PC ligado há $up h sem reiniciar (-10) — reinicie de verdade."}
+if($ramFreePct -lt 15){$score-=10; $rec+="Só $ramFreePct% de RAM livre agora (-10) — veja Processos que mais pesam."}
+if($game -eq 0){$score-=5; $rec+="Modo de Jogo desligado (-5) — ligue em Desempenho."}
+if($dvr -eq 1){$score-=8; $rec+="Gravação em segundo plano ligada (-8) — desligue em Sistema e extras."}
+if($mouse -ne '0'){$score-=5; $rec+="Aceleração do mouse ligada (-5) — desligue para mira 1:1."}
 if($score -lt 0){$score=0}
 if($rec.Count -eq 0){$rec=@('Nada urgente: o PC está bem cuidado. Rode a otimização completa antes da live e pronto.')}
 "SCORE|$score"
@@ -1598,6 +1598,14 @@ mod win {
         bottom: i32,
     }
     #[repr(C)]
+    struct MinMaxInfo {
+        reserved: Point,
+        max_size: Point,
+        max_position: Point,
+        min_track_size: Point,
+        max_track_size: Point,
+    }
+    #[repr(C)]
     struct DrawItemStruct {
         ctl_type: u32,
         ctl_id: u32,
@@ -1634,6 +1642,7 @@ mod win {
         fn LoadCursorW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
         fn LoadIconW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
         fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: BOOL) -> BOOL;
+        fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: BOOL) -> BOOL;
         fn FillRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
         fn FrameRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
         fn DrawTextW(hdc: HDC, text: LPCWSTR, count: i32, rect: *mut Rect, format: u32) -> i32;
@@ -1735,6 +1744,11 @@ mod win {
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WM_SIZE: UINT = 0x0005;
+    const WM_GETMINMAXINFO: UINT = 0x0024;
+    const EM_REPLACESEL: UINT = 0x00C2;
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_TABSTOP: u32 = 0x0001_0000;
@@ -1797,6 +1811,7 @@ mod win {
     static PROGRAMS: Mutex<Vec<InstalledProgram>> = Mutex::new(Vec::new());
     static DISPLAYED_PROGRAMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static RESIDUES: Mutex<Vec<Residue>> = Mutex::new(Vec::new());
+    static CONTROL_RECTS: Mutex<Vec<(usize, i32, i32, i32, i32)>> = Mutex::new(Vec::new());
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1895,6 +1910,11 @@ mod win {
         if !hwnd.is_null() && !font.is_null() {
             SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
         }
+        if !hwnd.is_null() {
+            if let Ok(mut rects) = CONTROL_RECTS.lock() {
+                rects.push((hwnd as usize, x, y, w, h));
+            }
+        }
         let page = BUILD_PAGE.load(Ordering::SeqCst);
         if page != 0 && !hwnd.is_null() {
             if let Ok(mut list) = PAGE_CONTROLS.lock() {
@@ -1921,6 +1941,28 @@ mod win {
             for (id, hwnd) in list.iter() {
                 if *id != 1001 && !(900..=905).contains(id) {
                     unsafe { EnableWindow(*hwnd as HWND, if enabled { 1 } else { 0 }) };
+                }
+            }
+        }
+    }
+
+    fn layout_for_size(client_w: i32, client_h: i32) {
+        if client_w < 100 || client_h < 100 {
+            return;
+        }
+        let sx = client_w as f64 / 1020.0;
+        let sy = client_h as f64 / 840.0;
+        if let Ok(rects) = CONTROL_RECTS.lock() {
+            for (hwnd, x, y, w, h) in rects.iter() {
+                unsafe {
+                    MoveWindow(
+                        *hwnd as HWND,
+                        (*x as f64 * sx).round() as i32,
+                        (*y as f64 * sy).round() as i32,
+                        ((*w as f64 * sx).round() as i32).max(10),
+                        ((*h as f64 * sy).round() as i32).max(10),
+                        1,
+                    );
                 }
             }
         }
@@ -1968,11 +2010,6 @@ mod win {
         button(parent, 903, "Inicialização", 448, 208, 158, font);
         button(parent, 904, "Desinstalar", 614, 208, 138, font);
         button(parent, 905, "Debloat e drivers", 760, 208, 178, font);
-        control(
-            parent, "STATIC",
-            "🛡 Ponto de restauração automático ao abrir, antes dos botões.",
-            0, 946, 208, 54, 40, 0, small,
-        );
 
         // ---------------- Página 1: Otimizar ----------------
         BUILD_PAGE.store(1, Ordering::SeqCst);
@@ -2014,7 +2051,7 @@ mod win {
 
         group(parent, " Manutenção oficial do Windows ", 20, 600, 980, 88, font);
         button(parent, 1060, "Criar ponto de restauração", 36, 628, 182, font);
-        button(parent, 1064, "Reiniciar como administrador", 228, 628, 182, font);
+        button(parent, 1064, "Reiniciar como admin", 228, 628, 182, font);
         button(parent, 1061, "Verificar arquivos (SFC)", 420, 628, 182, font);
         button(parent, 1062, "Windows Update", 612, 628, 182, font);
         button(parent, 1063, "Otimizar unidades", 804, 628, 182, font);
@@ -2088,9 +2125,10 @@ mod win {
         let score = control(parent, "STATIC", "—/100", 0, 36, 488, 230, 60, 0, score_font);
         SCORE_HWND.store(score as usize, Ordering::SeqCst);
         let reco = control(
-            parent, "STATIC",
-            "A análise roda sozinha depois da proteção. A nota desconta disco cheio, temporários, inicialização lotada, tempo sem reiniciar e ajustes de jogo desligados.",
-            0, 280, 482, 700, 64, 0, small,
+            parent, "EDIT",
+            "A análise roda sozinha depois da proteção. Aqui aparecem os motivos da nota, um por linha, com o desconto de cada um.",
+            ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
+            280, 482, 700, 100, 0, small,
         );
         RECO_HWND.store(reco as usize, Ordering::SeqCst);
         button(parent, 1100, "Analisar saúde do PC", 36, 548, 220, font);
@@ -2214,27 +2252,38 @@ mod win {
     }
 
     fn append_log(line: &str) {
-        let text = {
+        let hwnd = LOG_HWND.load(Ordering::SeqCst) as HWND;
+        let first = {
             let mut guard = match LOG_TEXT.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            if guard.starts_with("🛡 Criando") {
+            let first = guard.starts_with("🛡 Criando");
+            if first {
                 guard.clear();
             }
             if !guard.is_empty() {
-                guard.push_str("\r\n");
+                guard.push('\n');
             }
-            guard.push_str(&line.replace('\n', "\r\n"));
-            guard.clone()
+            guard.push_str(line);
+            first
         };
-        let hwnd = LOG_HWND.load(Ordering::SeqCst) as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                SetWindowTextW(hwnd, wide(&text).as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        let normalized = line.replace("\r\n", "\n").replace('\n', "\r\n");
+        unsafe {
+            if first {
+                SetWindowTextW(hwnd, wide(&normalized).as_ptr());
+            } else {
+                // Acrescenta no fim sem redesenhar o texto inteiro:
+                // era isso que sobrepunha as linhas no registro.
                 SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
-                SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+                let chunk = format!("\r\n{normalized}");
+                SendMessageW(hwnd, EM_REPLACESEL, 0, wide(&chunk).as_ptr() as LPARAM);
             }
+            SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
+            SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
         }
     }
 
@@ -2440,7 +2489,25 @@ mod win {
     }
 
     fn run_action_async(action: &'static str) {
-        append_log(&format!("… executando: {action}"));
+        let friendly = match action {
+            "health_score" => "analisando a saúde do PC",
+            "clean_temp" => "limpando temporários",
+            "empty_recycle" => "esvaziando a Lixeira",
+            "modo_live" => "aplicando o Modo Live",
+            "otimizacao_completa" => "aplicando a otimização completa",
+            "benchmark" => "rodando o benchmark",
+            "analyze_cleanup" => "analisando a limpeza",
+            "clean_deep" => "fazendo a limpeza profunda",
+            "debloat_list" => "listando bloatware",
+            "debloat_remove" => "removendo bloatware",
+            "drivers_check" => "verificando drivers",
+            "winget_list" => "listando atualizações de apps",
+            "winget_upgrade_all" => "atualizando todos os apps (demora)",
+            "temperatures" => "medindo temperaturas",
+            "export_report" => "exportando o relatório",
+            other => other,
+        };
+        append_log(&format!("… {friendly}"));
         let main = MAIN_HWND.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let result = do_action(action);
@@ -2465,6 +2532,17 @@ mod win {
                     start_monitor();
                     load_startup_list();
                     load_programs();
+                    0
+                }
+                WM_SIZE => {
+                    let client_w = (l & 0xFFFF) as i32;
+                    let client_h = ((l >> 16) & 0xFFFF) as i32;
+                    layout_for_size(client_w, client_h);
+                    0
+                }
+                WM_GETMINMAXINFO => {
+                    let info = &mut *(l as *mut MinMaxInfo);
+                    info.min_track_size = Point { x: 920, y: 780 };
                     0
                 }
                 WM_DESTROY => {
@@ -2712,7 +2790,7 @@ mod win {
                             );
                         }
                         append_log(&format!(
-                            "Saúde do PC: {score}/100\n{}",
+                            "Saúde do PC: {score}/100 — motivos da nota:\n{}",
                             reco.join("\n")
                         ));
                         refresh_diagnostic();
@@ -2926,7 +3004,7 @@ mod win {
                 0,
                 class_name.as_ptr(),
                 wide("Otimizador do Covil").as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
                 i32::MIN, i32::MIN, 1040, 880,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),

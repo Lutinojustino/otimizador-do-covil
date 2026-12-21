@@ -12,6 +12,10 @@ Win32 direta e **zero dependências externas**: executável de poucos
 centenas de KB e consumo mínimo. Para um otimizador, seria ironia o app
 ser o programa mais pesado do PC.
 
+Janela **redimensionável e maximizável**: o layout acompanha o tamanho,
+com mínimo de 920×780. A nota de saúde mostra os motivos com o desconto de
+cada um, no registro e na aba Monitor.
+
 ## Como instalar
 
 1. Rode `OtimizadorDoCovil-Instalador.exe`.
