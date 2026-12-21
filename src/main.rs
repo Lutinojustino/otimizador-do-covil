@@ -63,12 +63,11 @@ fn spawn_tool(program: &str, args: &[&str]) -> Result<(), String> {
         return Err("Esta ação só funciona no Windows.".into());
     }
     if program.to_lowercase().ends_with(".msc") {
-        return Command::new("mmc.exe")
-            .arg(program)
-            .args(args)
-            .spawn()
+        // .msc abre pela associação do Windows (ShellExecute via
+        // Start-Process): mmc.exe direto devolve erro 740 (elevação).
+        return run_ps(&format!("Start-Process {}", ps_quote(program)))
             .map(|_| ())
-            .map_err(|e| format!("Não consegui abrir {program}: {e}"));
+            .map_err(|e| format!("Não consegui abrir {program}: {}", short_error(&e)));
     }
     Command::new(program)
         .args(args)
