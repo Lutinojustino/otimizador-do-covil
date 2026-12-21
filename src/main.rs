@@ -1100,6 +1100,10 @@ struct InstalledProgram {
     /// 0 = o Windows não informou (EstimatedSize vazio, comum em jogo da
     /// Steam/Epic). Nunca mostrar como "0 MB".
     size_mb: f64,
+    /// Tamanho que o instalador declarou no registro (EstimatedSize).
+    /// Costuma ser chute: 1 MB para ferramenta com pasta bem maior,
+    /// ou valor velho que nunca atualiza. Guardado só para comparar.
+    declared_size_mb: f64,
     /// Tamanho veio de medição da pasta, não do registro.
     size_from_folder: bool,
     /// Já tentou medir (ou veio do cache): não medir de novo à toa.
@@ -1258,20 +1262,19 @@ Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemCompone
                 let display_icon = if f.len() > 8 { f[8].trim() } else { "" };
                 let size_location =
                     derive_size_location(&install_location, display_icon, &uninstall_string);
-                let mut size_mb: f64 =
+                let declared_size_mb: f64 =
                     f[3].trim().replace(',', ".").parse().unwrap_or(0.0);
+                let mut size_mb = declared_size_mb;
                 let mut size_from_folder = false;
-                let mut size_checked = size_mb > 0.0;
-                if size_mb <= 0.0 {
-                    if let Some((_, _, cached_mb, _)) = cache
-                        .iter()
-                        .find(|(n, loc, _, _)| n == &name && loc == &size_location)
-                    {
-                        size_checked = true;
-                        if *cached_mb > 0.0 {
-                            size_mb = *cached_mb;
-                            size_from_folder = true;
-                        }
+                let mut size_checked = false;
+                if let Some((_, _, cached_mb, _)) = cache
+                    .iter()
+                    .find(|(n, loc, _, _)| n == &name && loc == &size_location)
+                {
+                    size_checked = true;
+                    if *cached_mb > 0.0 {
+                        size_mb = *cached_mb;
+                        size_from_folder = true;
                     }
                 }
                 Some(InstalledProgram {
@@ -1279,6 +1282,7 @@ Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemCompone
                     version: f[1].trim().into(),
                     publisher: f[2].trim().into(),
                     size_mb,
+                    declared_size_mb,
                     size_from_folder,
                     size_checked,
                     install_location,
@@ -2765,10 +2769,18 @@ mod win {
     fn program_detail_text(prog: &InstalledProgram, measured: Option<Option<f64>>) -> String {
         let size = if prog.size_mb > 0.0 {
             if prog.size_from_folder {
-                format!(
-                    "{} (medido na pasta; o Windows não informou)",
-                    format_size_mb(prog.size_mb)
-                )
+                if prog.declared_size_mb > 0.0 {
+                    format!(
+                        "{} (medido na pasta; o Windows registrou {})",
+                        format_size_mb(prog.size_mb),
+                        format_size_mb(prog.declared_size_mb)
+                    )
+                } else {
+                    format!(
+                        "{} (medido na pasta; o Windows não informou)",
+                        format_size_mb(prog.size_mb)
+                    )
+                }
             } else {
                 format_size_mb(prog.size_mb)
             }
@@ -2872,7 +2884,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.5", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.6", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -3420,15 +3432,15 @@ mod win {
         let main = MAIN_HWND.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let programs = installed_programs();
-            // Quem veio zerado do registro (Steam/Epic e afins) é medido
-            // na pasta em segundo plano, um a um, e a lista vai se
-            // preenchendo sem travar a tela. Resultado fica em cache.
+            // Todo programa com pasta é medido em segundo plano, um a um:
+            // quem veio zerado (Steam/Epic) ganha tamanho, e quem veio com
+            // tamanho declarado estranho (1 MB para ferramenta bem maior)
+            // é corrigido pelo tamanho real da pasta. A lista vai se
+            // atualizando sem travar a tela. Resultado fica em cache.
             let to_measure: Vec<(String, String)> = programs
                 .iter()
                 .filter(|prog| {
-                    prog.size_mb <= 0.0
-                        && !prog.size_checked
-                        && !prog.size_location.is_empty()
+                    !prog.size_checked && !prog.size_location.is_empty()
                 })
                 .map(|prog| (prog.name.clone(), prog.size_location.clone()))
                 .collect();
@@ -3595,8 +3607,7 @@ mod win {
                                 let text = program_detail_text(&prog, None);
                                 SetWindowTextW(detail, wide(&text.replace('\n', "\r\n")).as_ptr());
                             }
-                            if prog.size_mb <= 0.0
-                                && !prog.size_checked
+                            if !prog.size_checked
                                 && !prog.size_location.is_empty()
                             {
                                 // Windows não informou o tamanho: mede a
