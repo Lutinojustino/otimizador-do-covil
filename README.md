@@ -66,7 +66,7 @@ extra antes de qualquer ação que mexe no sistema.
   (GPU/SSD/RAM/placa-mãe), saúde do disco, processos que mais pesam, lista
   da inicialização, Gerenciador de Dispositivos e troca de DNS
   (Cloudflare/automático).
-- **Aba Monitor**: CPU, RAM e disco em tempo real (barras atualizando a cada
+- **Aba Monitor**: CPU, RAM, disco e **placa de vídeo (uso 3D + VRAM usada/total)** em tempo real (barras atualizando a cada
   segundo), processos rodando, tempo sem reiniciar, **nota de saúde do PC
   (0–100) com recomendações** analisada automaticamente ao abrir,
   **benchmark rápido** de CPU/memória/disco para comparar antes/depois,

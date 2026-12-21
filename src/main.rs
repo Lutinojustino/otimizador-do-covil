@@ -1713,7 +1713,7 @@ fn confirm_text(id: &str) -> Option<&'static str> {
 mod win {
     use super::{
         auto_restore_point, clean_residues, confirm_text, diagnostic, do_action, installed_programs,
-        is_admin, is_modifying, mark_protected_cache, residue_needs_admin,
+        is_admin, is_modifying, mark_protected_cache, residue_needs_admin, run_ps,
         run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
         uninstall_program, InstalledProgram, Residue,
     };
@@ -1888,6 +1888,29 @@ mod win {
     extern "system" {
         fn InitCommonControlsEx(controls: *const InitCommonControlsEx) -> BOOL;
     }
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(data_source: LPCWSTR, user_data: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: *mut c_void, path: LPCWSTR, user_data: usize, counter: *mut *mut c_void,
+        ) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            counter: *mut c_void, format: u32, buffer_size: *mut u32, item_count: *mut u32,
+            buffer: *mut c_void,
+        ) -> u32;
+    }
+    #[repr(C)]
+    struct PdhFmtCounterValue {
+        status: u32,
+        _pad: u32,
+        double_value: f64,
+    }
+    #[repr(C)]
+    struct PdhFmtCounterValueItem {
+        name: *mut u16,
+        value: PdhFmtCounterValue,
+    }
 
     const WM_CREATE: UINT = 0x0001;
     const WM_DESTROY: UINT = 0x0002;
@@ -1973,6 +1996,8 @@ mod win {
     static RAM_LABEL: AtomicUsize = AtomicUsize::new(0);
     static DISK_BAR: AtomicUsize = AtomicUsize::new(0);
     static DISK_LABEL: AtomicUsize = AtomicUsize::new(0);
+    static GPU_BAR: AtomicUsize = AtomicUsize::new(0);
+    static GPU_LABEL: AtomicUsize = AtomicUsize::new(0);
     static MON_INFO_HWND: AtomicUsize = AtomicUsize::new(0);
     static STARTUP_LIST_HWND: AtomicUsize = AtomicUsize::new(0);
     static STARTUP_DETAIL_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2272,11 +2297,12 @@ mod win {
         // ---------------- Página 3: Monitor ----------------
         BUILD_PAGE.store(3, Ordering::SeqCst);
 
-        group(parent, " Monitor em tempo real ", 20, 252, 980, 190, font);
+        group(parent, " Monitor em tempo real ", 20, 252, 980, 196, font);
         let bars = [
-            ("CPU", 286, &CPU_BAR, &CPU_LABEL),
-            ("Memória RAM", 330, &RAM_BAR, &RAM_LABEL),
-            ("Disco C: usado", 374, &DISK_BAR, &DISK_LABEL),
+            ("CPU", 282, &CPU_BAR, &CPU_LABEL),
+            ("Memória RAM", 318, &RAM_BAR, &RAM_LABEL),
+            ("Disco C: usado", 354, &DISK_BAR, &DISK_LABEL),
+            ("GPU (placa de vídeo)", 390, &GPU_BAR, &GPU_LABEL),
         ];
         for (label, y, bar_slot, label_slot) in bars {
             control(parent, "STATIC", label, 0, 36, y + 2, 170, 22, 0, font);
@@ -2290,21 +2316,21 @@ mod win {
             let value = control(parent, "STATIC", "—", 0, 790, y + 2, 190, 22, 0, font);
             label_slot.store(value as usize, Ordering::SeqCst);
         }
-        let mon_info = control(parent, "STATIC", "Lendo sensores…", 0, 36, 414, 940, 22, 0, small);
+        let mon_info = control(parent, "STATIC", "Lendo sensores…", 0, 36, 424, 940, 22, 0, small);
         MON_INFO_HWND.store(mon_info as usize, Ordering::SeqCst);
 
-        group(parent, " Saúde do PC ", 20, 452, 980, 140, font);
+        group(parent, " Saúde do PC ", 20, 456, 980, 140, font);
         let score_font = make_font(44, true);
-        let score = control(parent, "STATIC", "—/100", 0, 36, 488, 230, 60, 0, score_font);
+        let score = control(parent, "STATIC", "—/100", 0, 36, 492, 230, 60, 0, score_font);
         SCORE_HWND.store(score as usize, Ordering::SeqCst);
         let reco = control(
             parent, "EDIT",
             "A análise roda sozinha depois da proteção. Aqui aparecem os motivos da nota, um por linha, com o desconto de cada um.",
             ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
-            280, 482, 700, 100, 0, small,
+            280, 486, 700, 100, 0, small,
         );
         RECO_HWND.store(reco as usize, Ordering::SeqCst);
-        button(parent, 1100, "Analisar saúde do PC", 36, 548, 220, font);
+        button(parent, 1100, "Analisar saúde do PC", 36, 552, 220, font);
 
         button(parent, 1101, "🏁 Benchmark rápido", 20, 612, 232, font);
         button(parent, 1102, "Analisar limpeza", 262, 612, 232, font);
@@ -2487,9 +2513,125 @@ mod win {
         ((ft.high as u64) << 32) | ft.low as u64
     }
 
+    /// Uso da GPU e VRAM pelos contadores oficiais do Windows (PDH),
+    /// os mesmos do Gerenciador de Tarefas. Sem processo externo.
+    struct GpuSampler {
+        query: *mut c_void,
+        engine: *mut c_void,
+        memory: *mut c_void,
+        vram_total_gb: f64,
+    }
+    impl GpuSampler {
+        fn new() -> Option<Self> {
+            unsafe {
+                let mut query: *mut c_void = std::ptr::null_mut();
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                    return None;
+                }
+                let mut engine: *mut c_void = std::ptr::null_mut();
+                let mut memory: *mut c_void = std::ptr::null_mut();
+                let ok_engine = PdhAddEnglishCounterW(
+                    query,
+                    wide("\\GPU Engine(*)\\Utilization Percentage").as_ptr(),
+                    0,
+                    &mut engine,
+                ) == 0;
+                let ok_memory = PdhAddEnglishCounterW(
+                    query,
+                    wide("\\GPU Adapter Memory(*)\\Dedicated Usage").as_ptr(),
+                    0,
+                    &mut memory,
+                ) == 0;
+                if !ok_engine && !ok_memory {
+                    return None;
+                }
+                PdhCollectQueryData(query);
+                // VRAM total do registro do driver (uma vez só).
+                let vram_total_gb = run_ps(
+                    "$ErrorActionPreference='SilentlyContinue'; $k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'; (Get-ChildItem $k | ForEach-Object { (Get-ItemProperty $_.PSPath).'HardwareInformation.qwMemorySize' } | Measure-Object -Maximum).Maximum / 1GB",
+                )
+                .ok()
+                .and_then(|out| out.trim().replace(',', ".").parse::<f64>().ok())
+                .unwrap_or(0.0);
+                Some(Self { query, engine, memory, vram_total_gb })
+            }
+        }
+        fn counter_items(&self, counter: *mut c_void) -> Vec<(String, f64)> {
+            if counter.is_null() {
+                return Vec::new();
+            }
+            unsafe {
+                let mut size: u32 = 0;
+                let mut count: u32 = 0;
+                PdhGetFormattedCounterArrayW(
+                    counter, 0x0000_0200, &mut size, &mut count, std::ptr::null_mut(),
+                );
+                if size == 0 {
+                    return Vec::new();
+                }
+                let mut buffer = vec![0u8; size as usize];
+                if PdhGetFormattedCounterArrayW(
+                    counter,
+                    0x0000_0200,
+                    &mut size,
+                    &mut count,
+                    buffer.as_mut_ptr() as *mut c_void,
+                ) != 0
+                {
+                    return Vec::new();
+                }
+                let items = buffer.as_ptr() as *const PdhFmtCounterValueItem;
+                let mut result = Vec::new();
+                for i in 0..count as usize {
+                    let item = &*items.add(i);
+                    if item.value.status != 0 || item.name.is_null() {
+                        continue;
+                    }
+                    let mut len = 0usize;
+                    while *item.name.add(len) != 0 {
+                        len += 1;
+                    }
+                    let name =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(item.name, len));
+                    result.push((name, item.value.double_value));
+                }
+                result
+            }
+        }
+        /// (uso 3D %, VRAM usada GB) — -1 quando o Windows não expõe.
+        fn sample(&self) -> (f64, f64) {
+            unsafe {
+                PdhCollectQueryData(self.query);
+            }
+            let engine_items = self.counter_items(self.engine);
+            let gpu_pct = if engine_items.is_empty() {
+                -1.0
+            } else {
+                engine_items
+                    .iter()
+                    .filter(|(name, _)| name.to_lowercase().contains("engtype_3d"))
+                    .map(|(_, value)| *value)
+                    .sum::<f64>()
+                    .min(100.0)
+            };
+            let memory_items = self.counter_items(self.memory);
+            let vram_used = if memory_items.is_empty() {
+                -1.0
+            } else {
+                memory_items
+                    .iter()
+                    .map(|(_, value)| *value)
+                    .fold(0.0f64, f64::max)
+                    / 1_073_741_824.0
+            };
+            (gpu_pct, vram_used)
+        }
+    }
+
     fn start_monitor() {
         let main = MAIN_HWND.load(Ordering::SeqCst);
         std::thread::spawn(move || {
+            let gpu_sampler = GpuSampler::new();
             let (mut prev_idle, mut prev_total) = (0u64, 0u64);
             loop {
                 let payload = unsafe {
@@ -2543,8 +2685,15 @@ mod win {
                         }
                         CloseHandle(snap);
                     }
+                    let (gpu_pct, vram_used_gb, vram_total_gb) = match &gpu_sampler {
+                        Some(sampler) => {
+                            let (pct, used) = sampler.sample();
+                            (pct, used, sampler.vram_total_gb)
+                        }
+                        None => (-1.0, -1.0, 0.0),
+                    };
                     format!(
-                        "{}|{}|{:.1}|{:.0}|{}|{:.0}|{:.1}|{}",
+                        "{}|{}|{:.1}|{:.0}|{}|{:.0}|{:.1}|{}|{:.0}|{:.1}|{:.0}",
                         cpu.clamp(0, 100),
                         mem.memory_load,
                         ram_free_gb,
@@ -2552,7 +2701,10 @@ mod win {
                         disk_used_pct.clamp(0, 100),
                         disk_free_gb,
                         uptime_h,
-                        procs
+                        procs,
+                        gpu_pct,
+                        vram_used_gb,
+                        vram_total_gb
                     )
                 };
                 let boxed = Box::into_raw(Box::new(payload)) as LPARAM;
@@ -3045,7 +3197,7 @@ mod win {
                 WM_APP_MONITOR => {
                     let payload = Box::from_raw(l as *mut String);
                     let f: Vec<&str> = payload.split('|').collect();
-                    if f.len() == 8 {
+                    if f.len() == 11 {
                         let set_bar = |bar: &AtomicUsize, label: &AtomicUsize, pct: &str, text: String| {
                             let bar_hwnd = bar.load(Ordering::SeqCst) as HWND;
                             if !bar_hwnd.is_null() {
@@ -3069,6 +3221,24 @@ mod win {
                             f[4],
                             format!("{}% · {} GB livres", f[4], f[5]),
                         );
+                        let gpu_pct: f64 = f[8].parse().unwrap_or(-1.0);
+                        if gpu_pct >= 0.0 {
+                            let vram_text = if f[10] != "0" && f[9] != "-1.0" {
+                                format!("{}% · VRAM {}/{} GB", f[8], f[9], f[10])
+                            } else if f[9] != "-1.0" {
+                                format!("{}% · VRAM {} GB", f[8], f[9])
+                            } else {
+                                format!("{}%", f[8])
+                            };
+                            set_bar(&GPU_BAR, &GPU_LABEL, f[8], vram_text);
+                        } else {
+                            set_bar(
+                                &GPU_BAR,
+                                &GPU_LABEL,
+                                "0",
+                                "sensor não exposto".into(),
+                            );
+                        }
                         let info = MON_INFO_HWND.load(Ordering::SeqCst) as HWND;
                         if !info.is_null() {
                             SetWindowTextW(
