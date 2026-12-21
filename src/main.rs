@@ -254,20 +254,47 @@ $lines -join "`n"
 /// como Teams/Outlook novo, e fica de propósito.
 const EDGE_REMOVE_PS: &str = r#"
 $ErrorActionPreference='SilentlyContinue'
-$edgeExe="${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-if(-not (Test-Path $edgeExe)){ 'O Microsoft Edge já não está instalado neste PC.'; exit }
-$setup=Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\*\Installer\setup.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-if(-not $setup){ 'Não achei o desinstalador oficial do Edge (setup.exe). Nada foi removido.'; exit }
-Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue
-$p=Start-Process $setup.FullName -ArgumentList '--uninstall','--system-level','--verbose-logging','--force-uninstall' -Wait -PassThru
-Start-Sleep -Seconds 3
+$lines=@()
+$edgeDir="${env:ProgramFiles(x86)}\Microsoft\Edge"
+$edgeExe="$edgeDir\Application\msedge.exe"
 if(Test-Path $edgeExe){
-  "O desinstalador do Edge rodou (código $($p.ExitCode)), mas o msedge.exe continua no disco. Pode ser bloqueio da Microsoft nesta versão do Windows — nada foi forçado além do caminho oficial."
+  $setup=Get-ChildItem "$edgeDir\Application\*\Installer\setup.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+  Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue
+  if($setup){
+    $p=Start-Process $setup.FullName -ArgumentList '--uninstall','--system-level','--verbose-logging','--force-uninstall' -Wait -PassThru
+    $lines+="Desinstalador oficial do Edge rodou (código $($p.ExitCode))."
+    Start-Sleep -Seconds 3
+  }
+  if(Test-Path $edgeExe){
+    # Recusou mesmo forçado: para os serviços de atualização do Edge e
+    # apaga a pasta do navegador. EdgeWebView/EdgeCore ficam: outros
+    # programas dependem deles.
+    Stop-Service edgeupdate,edgeupdatem -Force -ErrorAction SilentlyContinue
+    Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue
+    & takeown.exe /f "$edgeDir\Application" /r /d y | Out-Null
+    & icacls.exe "$edgeDir\Application" /grant Administradores:F /t /q | Out-Null
+    Remove-Item "$edgeDir\Application" -Recurse -Force -ErrorAction SilentlyContinue
+    if(Test-Path $edgeExe){ $lines+='A pasta do Edge resistiu à remoção. Reinicie o PC e tente de novo pelo mesmo botão.' }
+    else{ $lines+='Pasta do navegador Edge removida.' }
+  }
 } else {
-  'Microsoft Edge removido pelo desinstalador oficial.'
-  'O WebView2 foi preservado de propósito: programas como Teams e Outlook novo dependem dele.'
-  'Se o Windows Update trouxer o Edge de volta numa atualização grande, é só remover de novo aqui. Para reinstalar por vontade própria: microsoft.com/edge.'
+  $lines+='O Microsoft Edge já não estava instalado.'
 }
+# Trava anti-retorno: política do EdgeUpdate só para o navegador Edge
+# (GUID dele), sem tocar no WebView2, que continua atualizando.
+$pol='HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate'
+New-Item $pol -Force | Out-Null
+New-ItemProperty $pol -Name 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty $pol -Name 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty 'HKLM:\SOFTWARE\Microsoft\EdgeUpdate' -Name 'DoNotUpdateToEdgeWithChromium' -Value 1 -PropertyType DWord -Force | Out-Null
+$lines+='Trava anti-retorno aplicada: o atualizador do Edge está proibido por política de reinstalar o navegador (o WebView2 segue atualizando normalmente).'
+if(Test-Path $edgeExe){
+  $lines+='Resultado: Edge AINDA presente. Nada foi fingido — tente de novo após reiniciar.'
+} else {
+  $lines+='Resultado: Microsoft Edge removido e retorno automático travado.'
+  $lines+='Aviso honesto: uma atualização grande de recursos do Windows pode ignorar a trava e trazer o Edge de volta. Se voltar, é só clicar neste botão de novo.'
+}
+$lines -join "`n"
 "#;
 
 const TEMPERATURES_PS: &str = r#"
@@ -2379,6 +2406,15 @@ fn uninstall_program(prog: &InstalledProgram, progress: &dyn Fn(String)) -> (Str
     if !cfg!(windows) {
         return ("Desinstalar só funciona no Windows.".into(), Vec::new());
     }
+    // Edge pela desinstalação comum recusa (código 93) e volta na
+    // atualização do Windows. O caminho dele é o botão do Debloat,
+    // que força a remoção e trava o retorno.
+    if prog.name.trim().eq_ignore_ascii_case("Microsoft Edge") {
+        return (
+            "⚠ O Microsoft Edge não sai pela desinstalação comum — ele recusa (código 93) e volta na atualização do Windows.\nUse a aba “Debloat e drivers” → “Remover Microsoft Edge”: lá a remoção é forçada pelo desinstalador oficial e o retorno automático fica travado por política.".into(),
+            Vec::new(),
+        );
+    }
     let quiet = !prog.quiet_uninstall_string.is_empty();
     let command = if quiet {
         prog.quiet_uninstall_string.clone()
@@ -2470,7 +2506,7 @@ fn confirm_text(id: &str) -> Option<&'static str> {
         "dns_auto" => Some("Voltar o DNS da rede ativa para o automático?\nPrecisa de administrador."),
         "clean_deep" => Some("Limpeza profunda agora?\nTemporários, Lixeira, miniaturas, Delivery Optimization e cache do Windows Update. O serviço do Update é parado e reiniciado no processo."),
         "debloat_remove" => Some("Remover o bloatware pré-instalado da lista segura?\nNotícias, clima, Clipchamp, Teams pessoal, Copilot, Cortana, Widgets, Solitaire e joguinhos de fábrica. Xbox, Game Bar, Loja, Spotify e utilitários ficam. Tudo pode voltar pela Microsoft Store."),
-        "edge_remove" => Some("Remover o Microsoft Edge deste PC?\n\nUse só se você já tem outro navegador (Chrome, Firefox...) como principal. O WebView2 fica, porque outros programas dependem dele.\n\nO Windows Update pode trazer o Edge de volta numa atualização grande; dá para reinstalar quando quiser em microsoft.com/edge."),
+        "edge_remove" => Some("Remover o Microsoft Edge deste PC e travar o retorno automático?\n\nUse só se você já tem outro navegador (Chrome, Firefox...) como principal. O WebView2 fica e continua atualizando, porque outros programas dependem dele.\n\nAtualização grande de recursos do Windows ainda pode trazer o Edge de volta; se trouxer, remova de novo aqui. Reinstalar por vontade própria: microsoft.com/edge."),
         "winget_upgrade_all" => Some("Atualizar TODOS os aplicativos pelo winget agora?\nPode demorar e alguns programas vão fechar/reabrir durante a atualização. Salve seu trabalho antes."),
         _ => None,
     }
@@ -3065,7 +3101,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.6.0", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.6.1", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
