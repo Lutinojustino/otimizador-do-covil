@@ -1201,8 +1201,15 @@ fn derive_size_location(
         .trim()
         .trim_matches('"');
     if icon.contains(":\\") {
-        if let Some(parent) = PathBuf::from(icon).parent() {
-            return parent.to_string_lossy().into();
+        // Ícone de jogo Steam mora em Steam\\steam\\games: medir aquilo
+        // dá o tamanho da pasta de ícones (Delta Force "5 MB"), não do jogo.
+        let icon_lower = icon.to_lowercase();
+        if !icon_lower.contains("\\steam\\steam\\")
+            && !icon_lower.ends_with("\\steam.exe")
+        {
+            if let Some(parent) = PathBuf::from(icon).parent() {
+                return parent.to_string_lossy().into();
+            }
         }
     }
     if let Some((exe, _)) = split_uninstall_command(uninstall_string) {
@@ -1227,7 +1234,11 @@ fn derive_size_location(
     if !clean_name.is_empty()
         && !clean_name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
     {
-        let bases: Vec<PathBuf> = [
+        let mut bases: Vec<PathBuf> = steam_library_roots()
+            .into_iter()
+            .map(|root| root.join("steamapps").join("common"))
+            .collect();
+        bases.extend([
             std::env::var_os("ProgramFiles").map(PathBuf::from),
             std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
             std::env::var_os("LOCALAPPDATA")
@@ -1237,8 +1248,7 @@ fn derive_size_location(
             std::env::var_os("APPDATA").map(PathBuf::from),
         ]
         .into_iter()
-        .flatten()
-        .collect();
+        .flatten());
         for base in bases {
             let candidate = base.join(clean_name);
             if candidate.is_dir() {
@@ -1940,6 +1950,7 @@ fn delete_path_force(path: &PathBuf) -> Result<(), String> {
 /// Devolve (mensagem, resíduos que ficaram: falhas e órfãs mantidas).
 fn clean_residues(residues: &[Residue], include_orphans: bool) -> (String, Vec<Residue>) {
     let mut done = 0usize;
+    let mut done_labels: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut remaining: Vec<Residue> = Vec::new();
     let mut skipped_orphans = 0usize;
@@ -2054,7 +2065,10 @@ fn clean_residues(residues: &[Residue], include_orphans: bool) -> (String, Vec<R
             _ => Err("tipo desconhecido".into()),
         };
         match result {
-            Ok(()) => done += 1,
+            Ok(()) => {
+                done += 1;
+                done_labels.push(format!("• apagado: {label}"));
+            }
             Err(e) => {
                 failed.push(format!("• {label} — {e}"));
                 remaining.push(residue.clone());
@@ -2062,6 +2076,9 @@ fn clean_residues(residues: &[Residue], include_orphans: bool) -> (String, Vec<R
         }
     }
     let mut msg = format!("🧹 Resíduos limpos: {done} item(ns) apagado(s).");
+    if !done_labels.is_empty() {
+        msg.push_str(&format!("\n{}", done_labels.join("\n")));
+    }
     if skipped_orphans > 0 {
         msg.push_str(&format!(
             "\n{skipped_orphans} pasta(s) órfã(s) possível(is) foram mantidas — use o botão específico se conferir e quiser apagar."
@@ -3020,7 +3037,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.8", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.9", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
