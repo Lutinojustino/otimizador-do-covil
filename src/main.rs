@@ -1,0 +1,2978 @@
+//! Otimizador do Covil — aplicativo nativo Windows em Rust.
+//!
+//! Sem navegador, sem Electron, sem dependências externas:
+//! interface Win32 direta + biblioteca padrão. Janela própria, instalável,
+//! executável pequeno e consumo mínimo — o oposto de um app Electron.
+//!
+//! Regras do produto (iguais à v1): só otimização do Windows, limpeza segura,
+//! ajustes reversíveis, nada de desativar antivírus, nada de "limpar registro",
+//! nada de promessa de FPS. Ação destrutiva pede confirmação antes.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+// ---------------------------------------------------------------------------
+// Ações de otimização (lista fechada: a interface só chama estes IDs)
+// ---------------------------------------------------------------------------
+
+fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("Esta ação só funciona no Windows.".into());
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if out.status.success() {
+                Ok(text)
+            } else if !err.is_empty() {
+                Err(err)
+            } else if !text.is_empty() {
+                Err(text)
+            } else {
+                Err(format!("O comando terminou com código {:?}.", out.status.code()))
+            }
+        }
+        Err(e) => Err(format!("Não consegui executar {program}: {e}")),
+    }
+}
+
+fn run_ps(script: &str) -> Result<String, String> {
+    let full = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {script}"
+    );
+    run_cmd(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full],
+    )
+}
+
+fn spawn_tool(program: &str, args: &[&str]) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Esta ação só funciona no Windows.".into());
+    }
+    Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Não consegui abrir {program}: {e}"))
+}
+
+fn open_target(target: &str) -> Result<(), String> {
+    spawn_tool("rundll32", &["url.dll,FileProtocolHandler", target])
+}
+
+/// Antes da primeira alteração, guarda energia/Game Mode/transparência atuais
+/// em %LOCALAPPDATA%\OtimizadorDoCovil\backup-otimizador.json
+fn backup_once() {
+    if !cfg!(windows) {
+        return;
+    }
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let dir = PathBuf::from(base).join("OtimizadorDoCovil");
+    let path = dir.join("backup-otimizador.json");
+    if path.exists() {
+        return;
+    }
+    let plan = run_cmd("powercfg", &["/getactivescheme"]).unwrap_or_default();
+    let game = run_cmd(
+        "reg",
+        &["query", r"HKCU\Software\Microsoft\GameBar", "/v", "AutoGameModeEnabled"],
+    )
+    .unwrap_or_default();
+    let transp = run_cmd(
+        "reg",
+        &[
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "EnableTransparency",
+        ],
+    )
+    .unwrap_or_default();
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "");
+    let json = format!(
+        "{{\n  \"plano_energia\": \"{}\",\n  \"game_mode\": \"{}\",\n  \"transparencia\": \"{}\"\n}}\n",
+        esc(&plan),
+        esc(&game),
+        esc(&transp)
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(path, json);
+}
+
+fn reg_dword(path: &str, name: &str, value: u32) -> Result<String, String> {
+    backup_once();
+    run_cmd(
+        "reg",
+        &["add", path, "/v", name, "/t", "REG_DWORD", "/d", &value.to_string(), "/f"],
+    )
+}
+
+fn reg_string(path: &str, name: &str, value: &str) -> Result<String, String> {
+    backup_once();
+    run_cmd("reg", &["add", path, "/v", name, "/t", "REG_SZ", "/d", value, "/f"])
+}
+
+fn set_power(guid: &str) -> Result<String, String> {
+    backup_once();
+    run_cmd("powercfg", &["/setactive", guid])
+}
+
+fn clean_temp() -> String {
+    if !cfg!(windows) {
+        return "✗ Limpeza de temporários: só funciona no Windows.".into();
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(t) = std::env::var("TEMP") {
+        dirs.push(PathBuf::from(t));
+    }
+    if let Ok(root) = std::env::var("SystemRoot") {
+        dirs.push(PathBuf::from(root).join("Temp"));
+    }
+    let cutoff = SystemTime::now() - Duration::from_secs(24 * 3600);
+    let (mut freed, mut removed, mut skipped) = (0u64, 0u64, 0u64);
+    fn walk(dir: &PathBuf, cutoff: SystemTime, freed: &mut u64, removed: &mut u64, skipped: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&path, cutoff, freed, removed, skipped);
+                continue;
+            }
+            let old = meta.modified().map(|m| m < cutoff).unwrap_or(false);
+            if !old {
+                *skipped += 1;
+                continue;
+            }
+            let size = meta.len();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    *freed += size;
+                    *removed += 1;
+                }
+                Err(_) => *skipped += 1, // em uso ou sem permissão: ignora, sem forçar
+            }
+        }
+    }
+    for dir in &dirs {
+        walk(dir, cutoff, &mut freed, &mut removed, &mut skipped);
+    }
+    format!(
+        "✓ Temporários limpos: {:.1} MB liberados em {} arquivo(s) com mais de 1 dia. {} recente(s)/em uso foram mantidos.",
+        freed as f64 / 1024.0 / 1024.0,
+        removed,
+        skipped
+    )
+}
+
+fn diagnostic() -> String {
+    if !cfg!(windows) {
+        return "Demonstração fora do Windows: abra o aplicativo no seu PC para ver o diagnóstico real.".into();
+    }
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$os=Get-CimInstance Win32_OperatingSystem
+$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1
+$disk=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+$tempBytes=(Get-ChildItem $env:TEMP -Recurse -File -Force | Measure-Object Length -Sum).Sum
+if(-not $tempBytes){$tempBytes=0}
+$plan=((powercfg /getactivescheme) -join ' ') -replace '.*\(([^)]*)\).*','$1'
+$game=(Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar').AutoGameModeEnabled
+$transp=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize').EnableTransparency
+$startup=@(Get-CimInstance Win32_StartupCommand).Count
+$ramFree=[math]::Round($os.FreePhysicalMemory/1MB,1); $ramTotal=[math]::Round($os.TotalVisibleMemorySize/1MB,1)
+$diskFree=[math]::Round($disk.FreeSpace/1GB,1); $diskTotal=[math]::Round($disk.Size/1GB,1)
+$tempMB=[math]::Round($tempBytes/1MB,1)
+$up=[math]::Round(((Get-Date)-$os.LastBootUpTime).TotalHours,1)
+$gameTxt=if($game -eq 1){'Ligado'}elseif($game -eq 0){'Desligado'}else{'Padrão do Windows'}
+$transpTxt=if($transp -eq 0){'Desligada'}else{'Ligada'}
+$gpu=(Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1).Name
+$lines=@(
+ "$env:COMPUTERNAME · $($os.Caption) (build $($os.BuildNumber))",
+ "$($cpu.Name.Trim()) · uso $($cpu.LoadPercentage)%   |   GPU: $gpu",
+ "RAM: $ramFree GB livres de $ramTotal GB   |   Disco C:: $diskFree GB livres de $diskTotal GB   |   Temporários: $tempMB MB",
+ "Ligado há $up h   |   Modo de Jogo: $gameTxt   |   Transparência: $transpTxt   |   Energia: $plan   |   Inicialização: $startup programas"
+)
+if($diskTotal -gt 0 -and $diskFree/$diskTotal -lt 0.15){$lines+='⚠ Disco com menos de 15% livre: trava atualização e deixa tudo lento. Limpe temporários/Lixeira.'}
+if($tempMB -gt 500){$lines+='⚠ Mais de 500 MB de temporários: vale limpar.'}
+if($up -gt 72){$lines+='⚠ Mais de 3 dias sem reiniciar. Reiniciar de verdade resolve muita lentidão boba.'}
+if($startup -gt 15){$lines+='⚠ Muita coisa na inicialização. Revise e desligue só o que você reconhece.'}
+$lines -join "`n"
+"#;
+    match run_ps(script) {
+        Ok(text) if !text.is_empty() => text,
+        _ => "Não consegui ler o diagnóstico agora. Clique em Atualizar em alguns segundos.".into(),
+    }
+}
+
+const DEBLOAT_LIST_PS: &str = r#"
+$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','*CandyCrush*','*Disney*','*Spotify*','*TikTok*','*Facebook*','*Twitter*','*Netflix*','*Solitaire*')
+$achados=@()
+foreach($p in $padroes){ $achados+=Get-AppxPackage -Name $p -ErrorAction SilentlyContinue }
+$achados | Sort-Object Name -Unique | ForEach-Object { "• $($_.Name)" }
+"#;
+
+const DEBLOAT_REMOVE_PS: &str = r#"
+$padroes=@('Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.People','Microsoft.SkypeApp','Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.Clipchamp','MicrosoftTeams','Microsoft.Copilot','Microsoft.Windows.DevHome','Microsoft.Todos','Microsoft.PowerAutomateDesktop','*CandyCrush*','*Disney*','*Spotify*','*TikTok*','*Facebook*','*Twitter*','*Netflix*','*Solitaire*')
+$removidos=@(); $falhas=@()
+foreach($p in $padroes){
+  Get-AppxPackage -Name $p -ErrorAction SilentlyContinue | ForEach-Object {
+    try{ Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop; $removidos+=$_.Name }
+    catch{ $falhas+=$_.Name }
+  }
+}
+$lines=@()
+if($removidos){ $lines+="Removidos ($($removidos.Count)): $($removidos -join ', ')" }
+if($falhas){ $lines+="Não deu para remover: $($falhas -join ', ')" }
+if(-not $removidos -and -not $falhas){ $lines+='Nada da lista segura estava instalado.' }
+$lines+='Xbox, Game Bar, Loja, Terminal, Fotos e Calculadora foram preservados de propósito. Tudo removido pode voltar pela Microsoft Store.'
+$lines -join "`n"
+"#;
+
+const TEMPERATURES_PS: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+$lines=@('🌡 Temperaturas e sensores:')
+$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1
+$lines+="CPU: $($cpu.Name.Trim()) · clock atual $($cpu.CurrentClockSpeed) MHz de $($cpu.MaxClockSpeed) MHz · uso $($cpu.LoadPercentage)%"
+$zona=Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | Select-Object -First 1
+if($zona){ $lines+="Temperatura da zona térmica (placa/CPU): $([math]::Round($zona.CurrentTemperature/10-273.15)) °C" }
+else{ $lines+='Temperatura da CPU: o Windows não expõe esse sensor neste PC sem programa de monitoramento (HWiNFO/LibreHardwareMonitor). Não vou inventar número.' }
+$nvidia=Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if($nvidia){
+  $g=& nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv,noheader
+  $lines+="GPU NVIDIA: $g"
+} else {
+  $gpu=Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+  $uso=$null
+  try{
+    $uso=[math]::Round(((Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage').CounterSamples | Measure-Object CookedValue -Sum).Sum)
+  }catch{}
+  if($null -ne $uso){ $lines+="GPU: $($gpu.Name) · uso 3D $uso%" } else { $lines+="GPU: $($gpu.Name)" }
+  $lines+='Temperatura da GPU AMD/Intel: o Windows também não expõe sem o software do fabricante (AMD Software/Adrenalin mostra na aba Desempenho).'
+}
+try{
+  Get-PhysicalDisk | ForEach-Object {
+    $rel=$_ | Get-StorageReliabilityCounter
+    if($rel.Temperature){ $lines+="Disco $($_.FriendlyName): $($rel.Temperature) °C" }
+  }
+}catch{}
+$lines -join "`n"
+"#;
+
+/// Executa uma ação pelo ID e devolve a linha de registro para a interface.
+fn do_action(id: &str) -> String {
+    let ok = |title: &str, msg: &str| format!("✓ {title}: {msg}");
+    let fail = |title: &str, msg: &str| format!("✗ {title}: {msg}");
+    match id {
+        "clean_temp" => clean_temp(),
+        "empty_recycle" => match run_ps("Clear-RecycleBin -Force -ErrorAction Stop; 'ok'") {
+            Ok(_) => ok("Lixeira esvaziada", "pronto."),
+            Err(e) => fail("Lixeira", &e),
+        },
+        "flush_dns" => match run_cmd("ipconfig", &["/flushdns"]) {
+            Ok(_) => ok("Cache de DNS limpo", "ajuda quando site/jogo não resolve o endereço."),
+            Err(e) => fail("DNS", &e),
+        },
+        "ping_test" => match run_cmd("ping", &["-n", "4", "8.8.8.8"]) {
+            Ok(out) => format!("✓ Teste de rede (perda de pacotes = problema de conexão, não de otimização):\n{out}"),
+            Err(e) => fail("Teste de rede", &e),
+        },
+        "power_high" => match set_power("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") {
+            Ok(_) => ok("Alto desempenho ligado", "bom para jogo e live; consome mais energia."),
+            Err(e) => fail("Energia", &e),
+        },
+        "power_balanced" => match set_power("381b4222-f694-41f0-9685-ff5bb260df2e") {
+            Ok(_) => ok("Plano Equilibrado", "padrão recomendado do Windows."),
+            Err(e) => fail("Energia", &e),
+        },
+        "game_mode_on" => {
+            let a = reg_dword(r"HKCU\Software\Microsoft\GameBar", "AllowAutoGameMode", 1);
+            let b = reg_dword(r"HKCU\Software\Microsoft\GameBar", "AutoGameModeEnabled", 1);
+            match (a, b) {
+                (Ok(_), Ok(_)) => ok("Modo de Jogo ligado", "o Windows prioriza o jogo e segura atualizações em segundo plano."),
+                (Err(e), _) | (_, Err(e)) => fail("Modo de Jogo", &e),
+            }
+        }
+        "transparency_off" => match reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "EnableTransparency",
+            0,
+        ) {
+            Ok(_) => ok("Transparência desligada", "menos efeito visual, um pouco menos de carga na GPU. Reversível aqui."),
+            Err(e) => fail("Transparência", &e),
+        },
+        "transparency_on" => match reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "EnableTransparency",
+            1,
+        ) {
+            Ok(_) => ok("Transparência ligada", "visual padrão de volta."),
+            Err(e) => fail("Transparência", &e),
+        },
+        "visual_performance" => match reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
+            "VisualFXSetting",
+            2,
+        ) {
+            Ok(_) => ok("Efeitos visuais reduzidos", "ajustado para desempenho; alguns efeitos mudam após sair e entrar de novo."),
+            Err(e) => fail("Efeitos visuais", &e),
+        },
+        "visual_default" => match reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
+            "VisualFXSetting",
+            0,
+        ) {
+            Ok(_) => ok("Efeitos visuais no padrão", "o Windows volta a decidir."),
+            Err(e) => fail("Efeitos visuais", &e),
+        },
+        "modo_live" => {
+            let steps: Vec<String> = ["power_high", "game_mode_on", "transparency_off", "flush_dns"]
+                .iter()
+                .map(|s| do_action(s))
+                .collect();
+            format!("Modo Live aplicado:\n{}", steps.join("\n"))
+        }
+        "reverter_live" => {
+            let steps: Vec<String> = ["power_balanced", "transparency_on"]
+                .iter()
+                .map(|s| do_action(s))
+                .collect();
+            format!(
+                "Modo Live revertido (Modo de Jogo fica ligado, não prejudica o uso normal):\n{}",
+                steps.join("\n")
+            )
+        }
+        "restore_point" => match run_ps(
+            "Enable-ComputerRestore -Drive $env:SystemDrive; Checkpoint-Computer -Description 'Antes da otimizacao do Covil' -RestorePointType MODIFY_SETTINGS; 'ok'",
+        ) {
+            Ok(_) => ok("Ponto de restauração criado", "dá para voltar o Windows a este estado se algo der errado."),
+            Err(e) => fail(
+                "Ponto de restauração",
+                &format!("normalmente é falta de administrador ou Proteção do Sistema desligada. Rode o app como administrador e tente de novo. {e}"),
+            ),
+        },
+        "restart_admin" => {
+            // Reabre o próprio app elevado: aí o ponto de restauração
+            // automático da abertura consegue ser criado.
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().replace('\'', "''"))
+                .unwrap_or_default();
+            if exe.is_empty() {
+                fail("Administrador", "não consegui localizar o programa para reabrir.")
+            } else {
+                match run_ps(&format!("Start-Process -FilePath '{exe}' -Verb RunAs")) {
+                    Ok(_) => ok("Reabrindo como administrador", "aprove o pedido do Windows; esta janela vai fechar e a nova já cria o ponto de restauração."),
+                    Err(e) => fail("Administrador", &format!("o pedido foi recusado ou cancelado. {e}")),
+                }
+            }
+        }
+        "sfc" => match run_ps("Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-Command','sfc /scannow'") {
+            Ok(_) => ok("Verificação aberta", "aprove o pedido de administrador; o SFC demora alguns minutos."),
+            Err(e) => fail("Verificação do Windows", &e),
+        },
+        "open_startup" => match open_target("ms-settings:startupapps") {
+            Ok(()) => ok("Apps de inicialização abertos", "desligue só o que você reconhece. Na dúvida, não desligue."),
+            Err(e) => fail("Inicialização", &e),
+        },
+        "open_storage" => match open_target("ms-settings:storagesense") {
+            Ok(()) => ok("Armazenamento aberto", "use o Sensor de Armazenamento do próprio Windows."),
+            Err(e) => fail("Armazenamento", &e),
+        },
+        "open_update" => match open_target("ms-settings:windowsupdate") {
+            Ok(()) => ok("Windows Update aberto", "sistema e driver atualizados valem mais que 'otimizador milagroso'."),
+            Err(e) => fail("Windows Update", &e),
+        },
+        "open_focus" => match open_target("ms-settings:quiethours") {
+            Ok(()) => ok("Não perturbe aberto", "ative antes da live para notificação não aparecer na tela."),
+            Err(e) => fail("Não perturbe", &e),
+        },
+        "open_task_manager" => match spawn_tool("taskmgr.exe", &[]) {
+            Ok(()) => ok("Gerenciador de Tarefas aberto", "veja quem come CPU, memória e disco antes de culpar o Windows."),
+            Err(e) => fail("Gerenciador de Tarefas", &e),
+        },
+        "open_disk_cleanup" => match spawn_tool("cleanmgr.exe", &[]) {
+            Ok(()) => ok("Limpeza de Disco aberta", "ferramenta oficial para arquivos de sistema antigos."),
+            Err(e) => fail("Limpeza de Disco", &e),
+        },
+        "open_defrag" => match spawn_tool("dfrgui.exe", &[]) {
+            Ok(()) => ok("Otimizar unidades aberto", "em SSD é TRIM automático; em HD, desfragmentação. Não force toda hora."),
+            Err(e) => fail("Otimizar unidades", &e),
+        },
+        "dvr_off" => {
+            let a = reg_dword(r"HKCU\System\GameConfigStore", "GameDVR_Enabled", 0);
+            let b = reg_dword(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                "AppCaptureEnabled",
+                0,
+            );
+            match (a, b) {
+                (Ok(_), Ok(_)) => ok("Gravação em segundo plano desligada", "a Barra de Jogo para de gravar o tempo todo e liberar CPU/GPU para o jogo e a live."),
+                (Err(e), _) | (_, Err(e)) => fail("Gravação em segundo plano", &e),
+            }
+        }
+        "mouse_accel_off" => {
+            let mut last_err = String::new();
+            for name in ["MouseSpeed", "MouseThreshold1", "MouseThreshold2"] {
+                if let Err(e) = reg_string(r"HKCU\Control Panel\Mouse", name, "0") {
+                    last_err = e;
+                }
+            }
+            if last_err.is_empty() {
+                ok("Aceleração do mouse desligada", "mira 1:1, do jeito que jogo de tiro pede. Vale por completo ao sair e entrar de novo no Windows.")
+            } else {
+                fail("Aceleração do mouse", &last_err)
+            }
+        }
+        "hags_on" => match reg_dword(
+            r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "HwSchMode",
+            2,
+        ) {
+            Ok(_) => ok("Agendamento de GPU (HAGS) ligado", "só passa a valer depois de reiniciar o PC. Se der instabilidade em algum jogo, desligue em Configurações → Tela → Gráficos."),
+            Err(e) => fail("HAGS", &format!("precisa de administrador. {e}")),
+        }
+        "widgets_off" => {
+            let a = reg_dword(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                "TaskbarDa",
+                0,
+            );
+            let b = reg_dword(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                "ShowCopilotButton",
+                0,
+            );
+            match (a, b) {
+                (Ok(_), Ok(_)) => ok("Widgets/Copilot fora da barra de tarefas", "menos coisa rodando e chamando atenção. Reversível nas Configurações da barra de tarefas."),
+                (Err(e), _) | (_, Err(e)) => fail("Widgets/Copilot", &e),
+            }
+        }
+        "otimizacao_completa" => {
+            let steps: Vec<String> = [
+                "clean_temp",
+                "flush_dns",
+                "power_high",
+                "game_mode_on",
+                "transparency_off",
+                "dvr_off",
+                "mouse_accel_off",
+            ]
+            .iter()
+            .map(|step| do_action(step))
+            .collect();
+            format!(
+                "⚡ Otimização completa segura aplicada (tudo reversível, ponto de restauração já garantido na abertura):\n{}",
+                steps.join("\n")
+            )
+        }
+        "list_startup" => match run_ps(
+            "Get-CimInstance Win32_StartupCommand | Select-Object -First 40 Name,Location | Format-Table -AutoSize | Out-String -Width 200",
+        ) {
+            Ok(out) => format!("Programas que abrem junto com o Windows (desligue os desnecessários em Apps de inicialização):\n{out}"),
+            Err(e) => fail("Inicialização", &e),
+        }
+        "top_processes" => match run_ps(
+            "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 @{n='Programa';e={$_.ProcessName}},@{n='RAM_MB';e={[math]::Round($_.WorkingSet64/1MB)}},@{n='CPU_s';e={[math]::Round($_.CPU)}} | Format-Table -AutoSize | Out-String -Width 160",
+        ) {
+            Ok(out) => format!("Quem mais consome memória agora:\n{out}"),
+            Err(e) => fail("Processos", &e),
+        }
+        "system_info" => match run_ps(
+            r#"
+$gpu=Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+$ram=Get-CimInstance Win32_PhysicalMemory
+$discos=Get-PhysicalDisk | ForEach-Object { "$($_.FriendlyName) · $($_.MediaType) · $([math]::Round($_.Size/1GB)) GB · saúde: $($_.HealthStatus)" }
+$placa=Get-CimInstance Win32_BaseBoard
+$bios=Get-CimInstance Win32_BIOS
+@(
+ "GPU: $($gpu.Name) · driver $($gpu.DriverVersion)",
+ "RAM: $(@($ram).Count) pente(s) · $([math]::Round(($ram | Measure-Object Capacity -Sum).Sum/1GB)) GB · $(($ram | Select-Object -First 1).Speed) MHz",
+ "Discos: $($discos -join ' | ')",
+ "Placa-mãe: $($placa.Manufacturer) $($placa.Product) · BIOS $($bios.SMBIOSBIOSVersion)"
+) -join "`n"
+"#,
+        ) {
+            Ok(out) => format!("Info completa do PC:\n{out}"),
+            Err(e) => fail("Info do PC", &e),
+        }
+        "disk_health" => match run_ps(
+            "Get-PhysicalDisk | Select-Object FriendlyName,MediaType,HealthStatus,OperationalStatus,@{n='GB';e={[math]::Round($_.Size/1GB)}} | Format-Table -AutoSize | Out-String -Width 180",
+        ) {
+            Ok(out) => format!("Saúde dos discos (HealthStatus precisa estar Healthy):\n{out}"),
+            Err(e) => fail("Saúde do disco", &e),
+        }
+        "dns_cloudflare" => match run_ps(
+            "$a=Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1; if(-not $a){throw 'Nenhum adaptador de rede ativo encontrado.'}; Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('1.1.1.1','1.0.0.1') -ErrorAction Stop; Clear-DnsClientCache; \"DNS do adaptador $($a.Name) agora é Cloudflare (1.1.1.1).\"",
+        ) {
+            Ok(out) => ok("DNS trocado", &out),
+            Err(e) => fail("DNS Cloudflare", &format!("precisa de administrador. {e}")),
+        }
+        "dns_auto" => match run_ps(
+            "$a=Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1; if(-not $a){throw 'Nenhum adaptador de rede ativo encontrado.'}; Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop; Clear-DnsClientCache; \"DNS do adaptador $($a.Name) voltou ao automático do provedor/roteador.\"",
+        ) {
+            Ok(out) => ok("DNS automático", &out),
+            Err(e) => fail("DNS automático", &format!("precisa de administrador. {e}")),
+        }
+        "open_device_manager" => match spawn_tool("devmgmt.msc", &[]) {
+            Ok(()) => ok("Gerenciador de Dispositivos aberto", "triângulo amarelo = driver com problema. Driver de GPU se atualiza pelo site da NVIDIA/AMD, não por programa milagroso."),
+            Err(e) => fail("Dispositivos", &e),
+        }
+        "health_score" => match run_ps(
+            r#"
+$ErrorActionPreference='SilentlyContinue'
+$os=Get-CimInstance Win32_OperatingSystem
+$disk=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+$tempMB=[math]::Round(((Get-ChildItem $env:TEMP -Recurse -File -Force | Measure-Object Length -Sum).Sum)/1MB)
+$startup=@(Get-CimInstance Win32_StartupCommand).Count
+$up=[math]::Round(((Get-Date)-$os.LastBootUpTime).TotalHours,1)
+$ramFreePct=[math]::Round($os.FreePhysicalMemory/$os.TotalVisibleMemorySize*100)
+$diskFreePct=if($disk.Size){[math]::Round($disk.FreeSpace/$disk.Size*100)}else{100}
+$game=(Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar').AutoGameModeEnabled
+$dvr=(Get-ItemProperty 'HKCU:\System\GameConfigStore').GameDVR_Enabled
+$mouse=(Get-ItemProperty 'HKCU:\Control Panel\Mouse').MouseSpeed
+$score=100; $rec=@()
+if($diskFreePct -lt 15){$score-=25; $rec+="Disco C: com só $diskFreePct% livre — limpe temporários/Lixeira e arquivos grandes."}
+elseif($diskFreePct -lt 25){$score-=10; $rec+="Disco C: com $diskFreePct% livre — vale liberar espaço."}
+if($tempMB -gt 1000){$score-=10; $rec+="$tempMB MB de temporários — limpe."}
+elseif($tempMB -gt 500){$score-=5; $rec+="$tempMB MB de temporários — vale limpar."}
+if($startup -gt 20){$score-=15; $rec+="$startup programas na inicialização — desative os desnecessários na aba Inicialização."}
+elseif($startup -gt 10){$score-=8; $rec+="$startup programas na inicialização — revise a lista."}
+if($up -gt 72){$score-=10; $rec+="PC ligado há $up h sem reiniciar — reinicie de verdade."}
+if($ramFreePct -lt 15){$score-=10; $rec+="Só $ramFreePct% de RAM livre agora — veja Processos que mais pesam."}
+if($game -ne 1){$score-=5; $rec+="Modo de Jogo desligado — ligue em Desempenho."}
+if($dvr -ne 0){$score-=8; $rec+="Gravação em segundo plano ligada — desligue em Sistema e extras."}
+if($mouse -ne '0'){$score-=5; $rec+="Aceleração do mouse ligada — desligue para mira 1:1."}
+if($score -lt 0){$score=0}
+if($rec.Count -eq 0){$rec=@('Nada urgente: o PC está bem cuidado. Rode a otimização completa antes da live e pronto.')}
+"SCORE|$score"
+$rec | ForEach-Object { "• $_" }
+"#,
+        ) {
+            Ok(out) => out,
+            Err(e) => fail("Saúde do PC", &e),
+        },
+        "analyze_cleanup" => match run_ps(
+            r#"
+function Tam($path,$filtro='*'){ if(Test-Path $path){ [math]::Round(((Get-ChildItem $path -Recurse -File -Force -Filter $filtro -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1MB,1) } else { 0 } }
+$lixeira=0
+try{ $shell=New-Object -ComObject Shell.Application; $lixeira=[math]::Round((($shell.NameSpace(10).Items() | Measure-Object Size -Sum).Sum)/1MB,1) }catch{}
+$temp=Tam $env:TEMP
+$wu=Tam "$env:SystemRoot\SoftwareDistribution\Download"
+$thumb=Tam "$env:LOCALAPPDATA\Microsoft\Windows\Explorer" 'thumbcache*.db'
+$delivery=Tam "$env:SystemRoot\SoftwareDistribution\DeliveryOptimization"
+$total=[math]::Round($temp+$lixeira+$wu+$thumb+$delivery,1)
+@(
+ "Temporários do usuário: $temp MB",
+ "Lixeira: $lixeira MB",
+ "Cache do Windows Update: $wu MB",
+ "Cache de miniaturas: $thumb MB",
+ "Delivery Optimization: $delivery MB",
+ "TOTAL recuperável com segurança: $total MB"
+) -join "`n"
+"#,
+        ) {
+            Ok(out) => format!("Análise de limpeza (nada foi apagado ainda):\n{out}"),
+            Err(e) => fail("Análise de limpeza", &e),
+        },
+        "clean_deep" => {
+            let mut parts = vec![clean_temp()];
+            match run_ps(
+                r#"
+$ErrorActionPreference='SilentlyContinue'
+Clear-RecycleBin -Force
+Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\thumbcache*.db" -Force
+Remove-Item "$env:SystemRoot\SoftwareDistribution\DeliveryOptimization\*" -Recurse -Force
+Stop-Service wuauserv -Force
+Remove-Item "$env:SystemRoot\SoftwareDistribution\Download\*" -Recurse -Force
+Start-Service wuauserv
+'ok'
+"#,
+            ) {
+                Ok(_) => parts.push("✓ Limpeza profunda: Lixeira, miniaturas, Delivery Optimization e cache do Windows Update limpos (serviço do Update reiniciado).".into()),
+                Err(e) => parts.push(format!("✗ Limpeza profunda parcial: {e} (cache do Windows Update exige administrador).")),
+            }
+            parts.join("\n")
+        }
+        "benchmark" => benchmark(),
+        "export_report" => {
+            let desktop = std::env::var("USERPROFILE")
+                .map(|h| PathBuf::from(h).join("Desktop"))
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let path = desktop.join("Relatorio-Otimizador-do-Covil.txt");
+            let content = format!(
+                "OTIMIZADOR DO COVIL — RELATÓRIO DO PC\n====================================\n\nDIAGNÓSTICO\n{}\n\nSAÚDE\n{}\n\n{}\n\nLIMPEZA\n{}\n",
+                diagnostic(),
+                do_action("health_score"),
+                do_action("system_info"),
+                do_action("analyze_cleanup"),
+            );
+            match std::fs::write(&path, content) {
+                Ok(()) => ok("Relatório exportado", &format!("salvo em {}", path.display())),
+                Err(e) => fail("Relatório", &format!("não consegui salvar em {}: {e}", path.display())),
+            }
+        }
+        "debloat_list" => match run_ps(DEBLOAT_LIST_PS) {
+            Ok(out) if !out.trim().is_empty() => {
+                format!("Bloatware pré-instalado encontrado (removível pela Microsoft Store depois, se mudar de ideia):\n{out}")
+            }
+            Ok(_) => ok("Debloat", "nenhum bloatware da lista segura encontrado. PC limpo nesse ponto."),
+            Err(e) => fail("Debloat", &e),
+        },
+        "debloat_remove" => match run_ps(DEBLOAT_REMOVE_PS) {
+            Ok(out) => format!("Debloat aplicado:\n{out}"),
+            Err(e) => fail("Debloat", &e),
+        },
+        "telemetry_off" => {
+            let mut errors = Vec::new();
+            let settings: &[(&str, &str, u32)] = &[
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_IrisRecommendations", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowSyncProviderNotifications", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338393Enabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Enabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SilentInstalledAppsEnabled", 0),
+                (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled", 0),
+            ];
+            for (path, name, value) in settings {
+                if let Err(e) = reg_dword(path, name, *value) {
+                    errors.push(e);
+                }
+            }
+            if errors.is_empty() {
+                ok("Telemetria e sugestões desligadas", "ID de publicidade, experiências personalizadas, dicas, recomendações do menu Iniciar e instalação silenciosa de apps sugeridos. Não mexe no Defender nem em atualização de segurança.")
+            } else {
+                fail("Telemetria", &errors.join("; "))
+            }
+        }
+        "drivers_check" => match run_ps(
+            r#"
+$ErrorActionPreference='SilentlyContinue'
+$problemas=Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } | Select-Object Name,ConfigManagerErrorCode
+$drivers=Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -in 'DISPLAY','MEDIA','NET' -and $_.DriverDate } |
+  Sort-Object DeviceClass,DeviceName |
+  ForEach-Object { "$($_.DeviceClass) · $($_.DeviceName) · driver $($_.DriverVersion) de $($_.DriverDate.ToString('dd/MM/yyyy'))" }
+$lines=@()
+if($problemas){ $lines+='⚠ Dispositivos com problema:'; $problemas | ForEach-Object { $lines+="• $($_.Name) (código $($_.ConfigManagerErrorCode))" } }
+else{ $lines+='✓ Nenhum dispositivo com erro no Gerenciador de Dispositivos.' }
+$lines+='Drivers principais (vídeo/áudio/rede):'
+$lines+=$drivers
+$lines+='Driver de GPU se atualiza pelo site da NVIDIA/AMD/Intel — programa que promete atualizar todos os drivers costuma instalar o errado.'
+$lines -join "`n"
+"#,
+        ) {
+            Ok(out) => out,
+            Err(e) => fail("Drivers", &e),
+        },
+        "winget_list" => match run_cmd(
+            "winget",
+            &["upgrade", "--accept-source-agreements"],
+        ) {
+            Ok(out) => format!("Atualizações de aplicativos disponíveis (winget):\n{out}"),
+            Err(e) => fail("Winget", &format!("não consegui listar (winget ausente ou sem atualizações). {e}")),
+        },
+        "winget_upgrade_all" => match run_cmd(
+            "winget",
+            &[
+                "upgrade", "--all", "--silent",
+                "--accept-package-agreements", "--accept-source-agreements",
+            ],
+        ) {
+            Ok(out) => format!("Atualização de aplicativos concluída:\n{out}"),
+            Err(e) => fail("Winget", &e),
+        },
+        "windows_update_scan" => {
+            let _ = spawn_tool("UsoClient.exe", &["StartScan"]);
+            match open_target("ms-settings:windowsupdate") {
+                Ok(()) => ok("Windows Update", "busca de atualizações iniciada e tela aberta. Instale o que aparecer e reinicie se pedir."),
+                Err(e) => fail("Windows Update", &e),
+            }
+        }
+        "temperatures" => match run_ps(TEMPERATURES_PS) {
+            Ok(out) => out,
+            Err(e) => fail("Temperaturas", &e),
+        }
+        _ => fail("Ação desconhecida", "esta ação não existe nesta versão."),
+    }
+}
+
+/// O processo atual está elevado (administrador)?
+#[cfg(windows)]
+fn is_admin() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return false;
+        }
+        // TOKEN_ELEVATION { DWORD TokenIsElevated } — classe 20
+        let mut elevated: u32 = 0;
+        let mut ret: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            20,
+            &mut elevated as *mut u32 as *mut c_void,
+            4,
+            &mut ret,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+}
+#[cfg(not(windows))]
+fn is_admin() -> bool {
+    false
+}
+
+fn protection_cache_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base)
+        .join("OtimizadorDoCovil")
+        .join("ultima-protecao.txt")
+}
+
+/// Registra que um ponto foi criado/verificado agora. Evita pedir
+/// administrador a cada abertura: nas próximas 24h o app sabe que está
+/// protegido (é o mesmo intervalo em que o Windows não cria outro ponto).
+fn mark_protected_cache() {
+    let path = protection_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(path, now.to_string());
+}
+
+fn protection_cache_age_hours() -> Option<f64> {
+    let text = std::fs::read_to_string(protection_cache_path()).ok()?;
+    let saved: u64 = text.trim().parse().ok()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now >= saved {
+        Some((now - saved) as f64 / 3600.0)
+    } else {
+        None
+    }
+}
+
+/// Proteção automática da abertura: garante um ponto de restauração recente
+/// ANTES de liberar os botões, para o usuário não clicar em tudo sem proteção.
+///
+/// Devolve (status, mensagem):
+/// - "OK": protegido (ponto criado agora, recente, ou verificado há <24h).
+/// - "ELEVATE": sem ponto recente e sem administrador — a interface pede
+///   elevação automaticamente (UAC) e reabre elevado para criar o ponto.
+///   É isso que faz o ponto ser criado de verdade, sem depender de clique.
+/// - "FAIL": nem elevado conseguiu (ex.: Proteção do Sistema bloqueada).
+fn auto_restore_point() -> (&'static str, String) {
+    if !cfg!(windows) {
+        return ("FAIL", "Proteção automática só funciona no Windows.".into());
+    }
+    if let Some(age) = protection_cache_age_hours() {
+        if age < 24.0 {
+            return (
+                "OK",
+                format!(
+                    "🛡 Proteção ativa: ponto de restauração criado/verificado há {age:.1} h (vale por 24 h). Botões liberados."
+                ),
+            );
+        }
+    }
+    let script = r#"
+try {
+  $ultimo = $null
+  try { $ultimo = Get-ComputerRestorePoint -ErrorAction Stop | Sort-Object CreationTime -Descending | Select-Object -First 1 } catch {}
+  if ($ultimo) {
+    $quando = [System.Management.ManagementDateTimeConverter]::ToDateTime($ultimo.CreationTime)
+    if (((Get-Date) - $quando).TotalHours -lt 24) {
+      Write-Output ("RECENTE|" + $quando.ToString('dd/MM/yyyy HH:mm'))
+      exit 0
+    }
+  }
+  try { Enable-ComputerRestore -Drive $env:SystemDrive -ErrorAction Stop } catch {}
+  Checkpoint-Computer -Description 'Otimizador do Covil - protecao automatica' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+  Write-Output 'CRIADO|'
+} catch {
+  Write-Output ('ERRO|' + $_.Exception.Message)
+}
+"#;
+    match run_ps(script) {
+        Ok(out) => {
+            let out = out.trim();
+            if let Some(quando) = out.strip_prefix("RECENTE|") {
+                mark_protected_cache();
+                (
+                    "OK",
+                    format!("🛡 Proteção ativa: já existe ponto de restauração recente ({quando}). Botões liberados."),
+                )
+            } else if out.starts_with("CRIADO|") {
+                mark_protected_cache();
+                (
+                    "OK",
+                    "🛡 Proteção ativa: ponto de restauração criado agora, antes de qualquer clique. Botões liberados.".into(),
+                )
+            } else {
+                let detalhe = out.strip_prefix("ERRO|").unwrap_or(out).to_string();
+                if is_admin() {
+                    (
+                        "FAIL",
+                        format!(
+                            "⚠ SEM ponto de restauração, mesmo como administrador ({detalhe}). Provavelmente a Proteção do Sistema está desligada/bloqueada neste PC. Ative em: Painel de Controle → Sistema → Proteção do Sistema → disco C: → Configurar → Ativar."
+                        ),
+                    )
+                } else {
+                    (
+                        "ELEVATE",
+                        format!(
+                            "🛡 Para criar o ponto de restauração automaticamente, o Windows exige administrador ({detalhe}). Pedindo elevação agora — aprove o pedido do Windows."
+                        ),
+                    )
+                }
+            }
+        }
+        Err(e) => {
+            if is_admin() {
+                ("FAIL", format!("⚠ SEM ponto de restauração: falha ao criar ({e})."))
+            } else {
+                (
+                    "ELEVATE",
+                    "🛡 Pedindo administrador automaticamente para criar o ponto de restauração — aprove o pedido do Windows.".into(),
+                )
+            }
+        }
+    }
+}
+
+/// Ações que alteram o sistema (exigem proteção ou confirmação extra).
+fn is_modifying(id: &str) -> bool {
+    matches!(
+        id,
+        "clean_temp"
+            | "empty_recycle"
+            | "power_high"
+            | "power_balanced"
+            | "game_mode_on"
+            | "transparency_off"
+            | "transparency_on"
+            | "visual_performance"
+            | "visual_default"
+            | "modo_live"
+            | "reverter_live"
+            | "dvr_off"
+            | "mouse_accel_off"
+            | "hags_on"
+            | "widgets_off"
+            | "otimizacao_completa"
+            | "dns_cloudflare"
+            | "dns_auto"
+            | "clean_deep"
+            | "debloat_remove"
+            | "telemetry_off"
+            | "winget_upgrade_all"
+    )
+}
+
+/// Benchmark rápido e honesto: CPU, memória e disco, para comparar
+/// antes/depois sem depender de promessa. Não é teste de FPS.
+fn benchmark() -> String {
+    use std::time::Instant;
+    // CPU: mistura aritmética em 1 núcleo por ~1s de trabalho fixo
+    let start = Instant::now();
+    let mut acc: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i in 0..300_000_000u64 {
+        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i ^ (acc >> 33));
+    }
+    let cpu_s = start.elapsed().as_secs_f64();
+    std::hint::black_box(acc);
+    // Memória: cópia de 512 MB
+    let src = vec![7u8; 512 * 1024 * 1024];
+    let mut dst = vec![0u8; 512 * 1024 * 1024];
+    let start = Instant::now();
+    dst.copy_from_slice(&src);
+    let mem_s = start.elapsed().as_secs_f64();
+    std::hint::black_box(&dst);
+    // Disco: escrever e reler 128 MB em temporários
+    let path = std::env::temp_dir().join("otimizador-covil-benchmark.tmp");
+    let data = vec![0xA5u8; 128 * 1024 * 1024];
+    let start = Instant::now();
+    let write_ok = std::fs::write(&path, &data).is_ok();
+    let write_s = start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let read_ok = std::fs::read(&path).map(|d| d.len()).unwrap_or(0) == data.len();
+    let read_s = start.elapsed().as_secs_f64();
+    let _ = std::fs::remove_file(&path);
+    format!(
+        "🏁 Benchmark rápido (compare antes/depois das otimizações):\n• CPU (1 núcleo): {:.2} s no teste fixo\n• Memória: {:.0} MB/s de cópia\n• Disco: escrita {:.0} MB/s · leitura {:.0} MB/s{}\nIsso mede o PC, não FPS de jogo — FPS depende do jogo e da GPU.",
+        cpu_s,
+        512.0 / mem_s.max(0.001),
+        if write_ok { 128.0 / write_s.max(0.001) } else { 0.0 },
+        if read_ok { 128.0 / read_s.max(0.001) } else { 0.0 },
+        if write_ok && read_ok { "" } else { " (falha no teste de disco)" }
+    )
+}
+
+/// Itens de inicialização com estado: (nome, local, comando, ligado).
+fn startup_items() -> Vec<(String, String, String, bool)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+function Estado($hive,$nome){
+  $v=(Get-ItemProperty "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name $nome).$nome
+  if($v -and $v[0] -eq 3){ '0' } else { '1' }
+}
+Get-CimInstance Win32_StartupCommand | ForEach-Object {
+  $hive=if($_.Location -like 'HKLM*'){'HKLM:'}elseif($_.Location -like 'HKCU*'){'HKCU:'}else{''}
+  $estado=if($hive){ Estado $hive $_.Name } else { '1' }
+  "$($_.Name)|$($_.Location)|$estado|$($_.Command)"
+}
+"#;
+    match run_ps(script) {
+        Ok(out) => out
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, '|');
+                let name = parts.next()?.trim().to_string();
+                let location = parts.next()?.trim().to_string();
+                let enabled = parts.next()?.trim() != "0";
+                let command = parts.next().unwrap_or("").trim().to_string();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((name, location, command, enabled))
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Liga/desliga um item de inicialização do jeito oficial do Windows
+/// (StartupApproved), sem apagar o registro do programa.
+fn toggle_startup(name: &str, location: &str, enable: bool) -> String {
+    let hive = if location.starts_with("HKLM") {
+        "HKLM"
+    } else if location.starts_with("HKCU") {
+        "HKCU"
+    } else {
+        return format!(
+            "✗ “{name}” fica na pasta Inicializar, não no registro. Para desligar, apague o atalho da pasta (Win+R → shell:startup)."
+        );
+    };
+    let path = format!(
+        r"{hive}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    );
+    let data = if enable {
+        "020000000000000000000000"
+    } else {
+        "030000000000000000000000"
+    };
+    match run_cmd(
+        "reg",
+        &["add", &path, "/v", name, "/t", "REG_BINARY", "/d", data, "/f"],
+    ) {
+        Ok(_) => format!(
+            "✓ “{name}” {} na inicialização. Vale no próximo login/reinício.",
+            if enable { "ligado" } else { "desligado" }
+        ),
+        Err(e) => format!("✗ Não consegui alterar “{name}” (item de HKLM exige administrador): {e}"),
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Desinstalador sem resíduo
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct InstalledProgram {
+    name: String,
+    version: String,
+    publisher: String,
+    size_mb: f64,
+    install_location: String,
+    uninstall_string: String,
+    quiet_uninstall_string: String,
+    registry_key: String,
+}
+
+/// Resíduo encontrado: (tipo, descrição, alvo)
+/// tipo: "pasta" | "arquivo" | "registro" | "atalho" | "inicializacao" | "orfa"
+type Residue = (String, String, String);
+
+fn installed_programs() -> Vec<InstalledProgram> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$caminhos=@(
+ 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+ 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+ 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$vistos=@{}
+Get-ItemProperty $caminhos | Where-Object { $_.DisplayName -and $_.SystemComponent -ne 1 -and $_.UninstallString } |
+  Sort-Object DisplayName | ForEach-Object {
+    $chave="$($_.DisplayName)|$($_.DisplayVersion)"
+    if(-not $vistos.ContainsKey($chave)){
+      $vistos[$chave]=$true
+      $reg=$_.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::',''
+      $tam=if($_.EstimatedSize){[math]::Round($_.EstimatedSize/1024,1)}else{0}
+      @($_.DisplayName,$_.DisplayVersion,$_.Publisher,$tam,$_.InstallLocation,$_.UninstallString,$_.QuietUninstallString,$reg) -join "`t"
+    }
+  }
+"#;
+    match run_ps(script) {
+        Ok(out) => out
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() < 8 || f[0].trim().is_empty() {
+                    return None;
+                }
+                Some(InstalledProgram {
+                    name: f[0].trim().into(),
+                    version: f[1].trim().into(),
+                    publisher: f[2].trim().into(),
+                    size_mb: f[3].trim().replace(',', ".").parse().unwrap_or(0.0),
+                    install_location: f[4].trim().into(),
+                    uninstall_string: f[5].trim().into(),
+                    quiet_uninstall_string: f[6].trim().into(),
+                    registry_key: f[7].trim().into(),
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn name_tokens(name: &str, publisher: &str) -> Vec<String> {
+    let stop = [
+        "microsoft", "windows", "version", "x64", "x86", "64bit", "32bit", "the", "for",
+        "setup", "install", "update", "updater", "launcher", "edition", "software",
+    ];
+    let mut tokens: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.len() >= 4 && !stop.contains(&t.as_str()))
+        .collect();
+    let pub_norm = normalize(publisher);
+    if pub_norm.len() >= 4 && !stop.contains(&pub_norm.as_str()) {
+        tokens.push(pub_norm);
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn folder_size_mb(path: &PathBuf) -> f64 {
+    fn walk(dir: &PathBuf, total: &mut u64) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_dir() {
+                        walk(&entry.path(), total);
+                    } else {
+                        *total += meta.len();
+                    }
+                }
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(path, &mut total);
+    total as f64 / 1024.0 / 1024.0
+}
+
+/// Procura o que sobrou de um programa específico depois de desinstalar.
+fn scan_program_residues(prog: &InstalledProgram) -> Vec<Residue> {
+    let mut residues: Vec<Residue> = Vec::new();
+    let tokens = name_tokens(&prog.name, &prog.publisher);
+    let protected_folders = [
+        "microsoft", "windows", "commonfiles", "internetexplorer", "windowsdefender",
+        "windowspowershell", "windowsapps", "system32", "syswow64", "temp", "packages",
+        "google", "mozilla", "nvidia", "amd", "intel", "steam", "epicgames",
+    ];
+
+    // Pasta de instalação que sobrou
+    if !prog.install_location.is_empty() {
+        let loc = PathBuf::from(&prog.install_location);
+        if loc.exists() && loc.parent().is_some() {
+            residues.push((
+                "pasta".into(),
+                format!(
+                    "Pasta de instalação restante ({:.1} MB): {}",
+                    folder_size_mb(&loc),
+                    loc.display()
+                ),
+                loc.to_string_lossy().into(),
+            ));
+        }
+    }
+
+    // Pastas com o nome do programa/fabricante nos lugares clássicos
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "APPDATA"] {
+        if let Ok(v) = std::env::var(var) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    for root in &roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let folder_norm = normalize(&entry.file_name().to_string_lossy());
+                if folder_norm.len() < 4 || protected_folders.contains(&folder_norm.as_str()) {
+                    continue;
+                }
+                if tokens.iter().any(|t| folder_norm.contains(t.as_str())) {
+                    let target = path.to_string_lossy().to_string();
+                    if !residues.iter().any(|(_, _, t)| t == &target) {
+                        residues.push((
+                            "pasta".into(),
+                            format!(
+                                "Pasta restante ({:.1} MB): {}",
+                                folder_size_mb(&path),
+                                path.display()
+                            ),
+                            target,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Chaves de registro do programa/fabricante
+    let mut reg_candidates: Vec<String> = Vec::new();
+    if !prog.registry_key.is_empty() {
+        reg_candidates.push(prog.registry_key.clone());
+    }
+    for hive in ["HKCU", "HKLM"] {
+        if !prog.publisher.is_empty() && normalize(&prog.publisher) != "microsoft" {
+            reg_candidates.push(format!(r"{hive}\Software\{}\{}", prog.publisher, prog.name));
+            reg_candidates.push(format!(r"{hive}\Software\{}", prog.publisher));
+        }
+        reg_candidates.push(format!(r"{hive}\Software\{}", prog.name));
+    }
+    for key in reg_candidates {
+        if run_cmd("reg", &["query", &key]).is_ok()
+            && !residues.iter().any(|(_, _, t)| t == &key)
+        {
+            residues.push((
+                "registro".into(),
+                format!("Chave de registro restante: {key}"),
+                key,
+            ));
+        }
+    }
+
+    // Atalhos com o nome do programa
+    let mut shortcut_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        shortcut_roots.push(PathBuf::from(&home).join("Desktop"));
+        shortcut_roots.push(
+            PathBuf::from(&home)
+                .join("AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"),
+        );
+    }
+    shortcut_roots.push(PathBuf::from(r"C:\Users\Public\Desktop"));
+    shortcut_roots.push(PathBuf::from(
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+    ));
+    fn walk_shortcuts(
+        dir: &PathBuf,
+        tokens: &[String],
+        residues: &mut Vec<Residue>,
+        depth: usize,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_shortcuts(&path, tokens, residues, depth + 1);
+                } else if path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase() == "lnk")
+                    .unwrap_or(false)
+                {
+                    let file_norm = normalize(&entry.file_name().to_string_lossy());
+                    if tokens.iter().any(|t| file_norm.contains(t.as_str())) {
+                        let target = path.to_string_lossy().to_string();
+                        if !residues.iter().any(|(_, _, t)| t == &target) {
+                            residues.push((
+                                "atalho".into(),
+                                format!("Atalho restante: {}", path.display()),
+                                target,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for root in &shortcut_roots {
+        walk_shortcuts(root, &tokens, &mut residues, 0);
+    }
+    residues
+}
+
+/// Varredura geral: resíduo de desinstalações antigas.
+fn scan_general_residues() -> Vec<Residue> {
+    let mut residues: Vec<Residue> = Vec::new();
+    if !cfg!(windows) {
+        return residues;
+    }
+    // Entradas quebradas, inicialização quebrada e atalhos quebrados (PowerShell)
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$caminhos=@('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+Get-ItemProperty $caminhos | Where-Object { $_.DisplayName } | ForEach-Object {
+  $loc=$_.InstallLocation
+  if($loc -and -not (Test-Path $loc)){
+    $reg=$_.PSPath -replace '^Microsoft\.PowerShell\.Core\\Registry::',''
+    "registro`tEntrada de desinstalação quebrada: $($_.DisplayName) (pasta sumiu: $loc)`t$reg"
+  }
+}
+Get-CimInstance Win32_StartupCommand | ForEach-Object {
+  $cmd=$_.Command -replace '^"([^"]+)".*','$1' -replace '^([^\s]+).*','$1'
+  if($cmd -like '*:\*' -and -not (Test-Path $cmd)){
+    "inicializacao`tInicialização quebrada: $($_.Name) aponta para arquivo que não existe ($cmd)`t$($_.Location)|$($_.Name)"
+  }
+}
+$shell=New-Object -ComObject WScript.Shell
+$pastas=@("$env:USERPROFILE\Desktop","C:\Users\Public\Desktop","$env:APPDATA\Microsoft\Windows\Start Menu\Programs","C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
+foreach($pasta in $pastas){
+  Get-ChildItem $pasta -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {
+    $alvo=$shell.CreateShortcut($_.FullName).TargetPath
+    if($alvo -and $alvo -like '*:\*' -and -not (Test-Path $alvo)){
+      "atalho`tAtalho quebrado: $($_.FullName) → $alvo`t$($_.FullName)"
+    }
+  }
+}
+"#;
+    if let Ok(out) = run_ps(script) {
+        for line in out.lines() {
+            let f: Vec<&str> = line.splitn(3, '\t').collect();
+            if f.len() == 3 {
+                residues.push((f[0].trim().into(), f[1].trim().into(), f[2].trim().into()));
+            }
+        }
+    }
+
+    // Pastas órfãs prováveis em AppData/ProgramData (sem programa instalado
+    // correspondente e sem mexer há mais de 30 dias) — marcadas como
+    // "possível" para o usuário conferir antes de apagar.
+    let installed = installed_programs();
+    let mut known: Vec<String> = Vec::new();
+    for prog in &installed {
+        known.extend(name_tokens(&prog.name, &prog.publisher));
+        known.push(normalize(&prog.name));
+        known.push(normalize(&prog.publisher));
+    }
+    let protected = [
+        "microsoft", "windows", "google", "mozilla", "nvidia", "amd", "intel", "steam",
+        "discord", "spotify", "packages", "temp", "cache", "crashpad", "squirreltemp",
+        "comms", "connecteddevicesplatform", "d3dscache", "fontconfig", "pip", "npm",
+        "nuget", "yarn", "cargo", "rustup", "code", "obs-studio", "obsstudio",
+    ];
+    let cutoff = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    for var in ["LOCALAPPDATA", "APPDATA", "ProgramData"] {
+        let Ok(root) = std::env::var(var) else { continue };
+        let root = PathBuf::from(root);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let folder_norm = normalize(&entry.file_name().to_string_lossy());
+                if folder_norm.len() < 4
+                    || protected.contains(&folder_norm.as_str())
+                    || known.iter().any(|k| !k.is_empty() && (folder_norm.contains(k.as_str()) || k.contains(&folder_norm)))
+                {
+                    continue;
+                }
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|m| m < cutoff)
+                    .unwrap_or(false);
+                if old {
+                    residues.push((
+                        "orfa".into(),
+                        format!(
+                            "Possível resíduo (pasta órfã, {:.1} MB, sem uso há +30 dias — confira): {}",
+                            folder_size_mb(&path),
+                            path.display()
+                        ),
+                        path.to_string_lossy().into(),
+                    ));
+                }
+            }
+        }
+    }
+    residues
+}
+
+/// Apaga os resíduos listados, com trava de segurança nos caminhos.
+fn clean_residues(residues: &[Residue], include_orphans: bool) -> String {
+    let mut done = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let mut skipped_orphans = 0usize;
+    let allowed_roots: Vec<PathBuf> = [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+    ]
+    .iter()
+    .filter_map(|v| std::env::var(v).ok())
+    .map(PathBuf::from)
+    .collect();
+
+    for (kind, label, target) in residues {
+        if kind == "orfa" && !include_orphans {
+            skipped_orphans += 1;
+            continue;
+        }
+        let result: Result<(), String> = match kind.as_str() {
+            "pasta" | "orfa" => {
+                let path = PathBuf::from(target);
+                let inside = allowed_roots
+                    .iter()
+                    .any(|root| path.starts_with(root) && path != *root);
+                if !inside {
+                    Err("caminho fora das áreas permitidas, não apaguei".into())
+                } else if path.exists() {
+                    std::fs::remove_dir_all(&path).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            "atalho" | "arquivo" => {
+                let path = PathBuf::from(target);
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            "registro" => {
+                if target.contains("CurrentVersion\\Uninstall")
+                    || target.starts_with("HKCU\\Software\\")
+                    || target.starts_with("HKLM\\Software\\")
+                {
+                    run_cmd("reg", &["delete", target, "/f"]).map(|_| ())
+                } else {
+                    Err("chave fora das áreas permitidas, não apaguei".into())
+                }
+            }
+            "inicializacao" => {
+                // alvo: "HKCU\...\Run|Nome" ou "Startup|Nome"
+                let mut parts = target.splitn(2, '|');
+                let location = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                if location.starts_with("HKCU") || location.starts_with("HKLM") {
+                    run_cmd("reg", &["delete", location, "/v", name, "/f"]).map(|_| ())
+                } else {
+                    Err("item da pasta Inicializar: apague o atalho manualmente".into())
+                }
+            }
+            _ => Err("tipo desconhecido".into()),
+        };
+        match result {
+            Ok(()) => done += 1,
+            Err(e) => failed.push(format!("• {label} — {e}")),
+        }
+    }
+    let mut msg = format!("🧹 Resíduos limpos: {done} item(ns) apagado(s).");
+    if skipped_orphans > 0 {
+        msg.push_str(&format!(
+            "\n{skipped_orphans} pasta(s) órfã(s) possível(is) foram mantidas — use o botão específico se conferir e quiser apagar."
+        ));
+    }
+    if !failed.is_empty() {
+        msg.push_str(&format!("\nNão deu para apagar:\n{}", failed.join("\n")));
+    }
+    msg
+}
+
+/// Desinstala pelo desinstalador oficial do programa, espera terminar e
+/// já procura o resíduo que sobrou. Devolve (mensagem, resíduos).
+fn uninstall_program(prog: &InstalledProgram) -> (String, Vec<Residue>) {
+    if !cfg!(windows) {
+        return ("Desinstalar só funciona no Windows.".into(), Vec::new());
+    }
+    let command = if !prog.quiet_uninstall_string.is_empty() {
+        prog.quiet_uninstall_string.clone()
+    } else {
+        // MSI: /I vira /X (desinstalar) com interface passiva
+        let lower = prog.uninstall_string.to_lowercase();
+        if lower.contains("msiexec") && lower.contains("/i") {
+            prog.uninstall_string
+                .replace("/I", "/X")
+                .replace("/i", "/X")
+                + " /passive"
+        } else {
+            prog.uninstall_string.clone()
+        }
+    };
+    if command.is_empty() {
+        return (
+            format!("✗ “{}” não tem desinstalador registrado.", prog.name),
+            Vec::new(),
+        );
+    }
+    // Roda via cmd esperando o desinstalador terminar de verdade.
+    let script = format!(
+        "$p=Start-Process cmd.exe -ArgumentList '/c',{} -Wait -PassThru -WindowStyle Normal; \"codigo=$($p.ExitCode)\"",
+        ps_quote(&command)
+    );
+    let result = run_ps(&script);
+    // Alguns desinstaladores se relançam e o pai sai antes: espera a
+    // entrada sumir do registro por até 60s.
+    for _ in 0..30 {
+        if run_cmd("reg", &["query", &prog.registry_key]).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let still_registered = run_cmd("reg", &["query", &prog.registry_key]).is_ok();
+    let residues = scan_program_residues(prog);
+    let mut msg = match result {
+        Ok(out) => format!(
+            "Desinstalação de “{}” executada ({out}).{}",
+            prog.name,
+            if still_registered {
+                " A entrada ainda aparece no registro — pode ter sido cancelada no assistente ou ainda estar terminando."
+            } else {
+                " Entrada removida do registro."
+            }
+        ),
+        Err(e) => format!("✗ Falha ao desinstalar “{}”: {e}", prog.name),
+    };
+    if residues.is_empty() {
+        msg.push_str("\n🛡 Nenhum resíduo encontrado: desinstalação limpa.");
+    } else {
+        msg.push_str(&format!(
+            "\n⚠ Sobraram {} resíduo(s) — veja a lista abaixo e use “Limpar resíduos” para apagar sem deixar rastro.",
+            residues.len()
+        ));
+    }
+    (msg, residues)
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Texto de confirmação para ações destrutivas / administrativas.
+fn confirm_text(id: &str) -> Option<&'static str> {
+    match id {
+        "clean_temp" => Some("Limpar arquivos temporários com mais de 1 dia?\nArquivos recentes e em uso serão mantidos."),
+        "empty_recycle" => Some("Esvaziar a Lixeira agora?\nIsso apaga de vez o que está nela."),
+        "restore_point" => Some("Criar um ponto de restauração agora?\nPode pedir permissão de administrador."),
+        "sfc" => Some("Abrir a verificação de arquivos do Windows (SFC)?\nVai pedir administrador e demora alguns minutos."),
+        "otimizacao_completa" => Some("Aplicar a otimização completa segura?\nLimpa temporários, limpa DNS, Alto desempenho, Modo de Jogo, transparência off, gravação em 2º plano off e aceleração do mouse off. Tudo reversível."),
+        "hags_on" => Some("Ligar o agendamento de GPU (HAGS)?\nPrecisa de administrador e só vale depois de reiniciar o PC."),
+        "dns_cloudflare" => Some("Trocar o DNS da rede ativa para Cloudflare (1.1.1.1)?\nPrecisa de administrador. Dá para voltar ao automático aqui mesmo."),
+        "dns_auto" => Some("Voltar o DNS da rede ativa para o automático?\nPrecisa de administrador."),
+        "clean_deep" => Some("Limpeza profunda agora?\nTemporários, Lixeira, miniaturas, Delivery Optimization e cache do Windows Update. O serviço do Update é parado e reiniciado no processo."),
+        "debloat_remove" => Some("Remover o bloatware pré-instalado da lista segura?\nNotícias, clima, Clipchamp, Teams pessoal, Copilot, Solitaire, Spotify/TikTok/etc. de fábrica. Xbox, Game Bar, Loja e utilitários ficam. Tudo pode voltar pela Microsoft Store."),
+        "winget_upgrade_all" => Some("Atualizar TODOS os aplicativos pelo winget agora?\nPode demorar e alguns programas vão fechar/reabrir durante a atualização. Salve seu trabalho antes."),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interface nativa Win32 (janela própria, nada de navegador)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win {
+    use super::{
+        auto_restore_point, clean_residues, confirm_text, diagnostic, do_action, installed_programs,
+        is_modifying, mark_protected_cache, scan_general_residues, startup_items, toggle_startup,
+        uninstall_program, InstalledProgram, Residue,
+    };
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    type HWND = *mut c_void;
+    type HINSTANCE = *mut c_void;
+    type HBRUSH = *mut c_void;
+    type HFONT = *mut c_void;
+    type HDC = *mut c_void;
+    type WPARAM = usize;
+    type LPARAM = isize;
+    type LRESULT = isize;
+    type UINT = u32;
+    type BOOL = i32;
+    type LPCWSTR = *const u16;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: HINSTANCE,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: HBRUSH,
+        lpsz_menu_name: LPCWSTR,
+        lpsz_class_name: LPCWSTR,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Msg {
+        hwnd: HWND,
+        message: UINT,
+        w_param: WPARAM,
+        l_param: LPARAM,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct DrawItemStruct {
+        ctl_type: u32,
+        ctl_id: u32,
+        item_id: u32,
+        item_action: u32,
+        item_state: u32,
+        hwnd_item: HWND,
+        h_dc: HDC,
+        rc_item: Rect,
+        item_data: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(wc: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32, class_name: LPCWSTR, window_name: LPCWSTR, style: u32,
+            x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: *mut c_void,
+            instance: HINSTANCE, param: *mut c_void,
+        ) -> HWND;
+        fn DefWindowProcW(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT;
+        fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: UINT, max: UINT) -> BOOL;
+        fn TranslateMessage(msg: *const Msg) -> BOOL;
+        fn DispatchMessageW(msg: *const Msg) -> LRESULT;
+        fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+        fn UpdateWindow(hwnd: HWND) -> BOOL;
+        fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+        fn PostQuitMessage(code: i32);
+        fn PostMessageW(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> BOOL;
+        fn SendMessageW(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT;
+        fn SetWindowTextW(hwnd: HWND, text: LPCWSTR) -> BOOL;
+        fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+        fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, ty: u32) -> i32;
+        fn LoadCursorW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
+        fn LoadIconW(instance: HINSTANCE, name: LPCWSTR) -> *mut c_void;
+        fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: BOOL) -> BOOL;
+        fn FillRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
+        fn FrameRect(hdc: HDC, rect: *const Rect, brush: HBRUSH) -> i32;
+        fn DrawTextW(hdc: HDC, text: LPCWSTR, count: i32, rect: *mut Rect, format: u32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> HBRUSH;
+        fn CreateFontW(
+            h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32,
+            strike: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32,
+            pitch_family: u32, face: LPCWSTR,
+        ) -> HFONT;
+        fn SetTextColor(hdc: HDC, color: u32) -> u32;
+        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+        fn DeleteObject(obj: *mut c_void) -> BOOL;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        cnt_usage: u32,
+        process_id: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        cnt_threads: u32,
+        parent_process_id: u32,
+        pri_class_base: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+    #[repr(C)]
+    struct InitCommonControlsEx {
+        size: u32,
+        icc: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: LPCWSTR) -> HINSTANCE;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> BOOL;
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> BOOL;
+        fn GetDiskFreeSpaceExW(
+            path: LPCWSTR, free_available: *mut u64, total: *mut u64, total_free: *mut u64,
+        ) -> BOOL;
+        fn GetTickCount64() -> u64;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> BOOL;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> BOOL;
+        fn CloseHandle(handle: *mut c_void) -> BOOL;
+    }
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn InitCommonControlsEx(controls: *const InitCommonControlsEx) -> BOOL;
+    }
+
+    const WM_CREATE: UINT = 0x0001;
+    const WM_DESTROY: UINT = 0x0002;
+    const WM_COMMAND: UINT = 0x0111;
+    const WM_DRAWITEM: UINT = 0x002B;
+    const WM_CTLCOLORSTATIC: UINT = 0x0138;
+    const WM_CTLCOLOREDIT: UINT = 0x0133;
+    const WM_SETFONT: UINT = 0x0030;
+    const WM_APP_LOG: UINT = 0x8000 + 1;
+    const WM_APP_DIAG: UINT = 0x8000 + 2;
+    const WM_APP_PROTECTION: UINT = 0x8000 + 3;
+    const WM_APP_MONITOR: UINT = 0x8000 + 4;
+    const WM_APP_STARTUP: UINT = 0x8000 + 5;
+    const WM_APP_PROGRAMS: UINT = 0x8000 + 6;
+    const WM_APP_RESIDUES: UINT = 0x8000 + 7;
+    const WM_APP_UNINSTALL_DONE: UINT = 0x8000 + 8;
+    const WM_CTLCOLORLISTBOX: UINT = 0x0134;
+    const LBS_NOTIFY: u32 = 0x0001;
+    const LB_ADDSTRING: UINT = 0x0180;
+    const LB_RESETCONTENT: UINT = 0x0184;
+    const LB_GETCURSEL: UINT = 0x0188;
+    const PBM_SETPOS: UINT = 0x0402;
+    const PBM_SETRANGE32: UINT = 0x0406;
+    const PBM_SETBARCOLOR: UINT = 0x0409;
+    const PBM_SETBKCOLOR: UINT = 0x2001;
+    const WS_OVERLAPPED: u32 = 0x0000_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    const WS_BORDER: u32 = 0x0080_0000;
+    const WS_VSCROLL: u32 = 0x0020_0000;
+    const BS_OWNERDRAW: u32 = 0x0000_000B;
+    const BS_GROUPBOX: u32 = 0x0000_0007;
+    const ES_MULTILINE: u32 = 0x0004;
+    const ES_READONLY: u32 = 0x0800;
+    const ES_AUTOVSCROLL: u32 = 0x0040;
+    const EM_SETSEL: UINT = 0x00B1;
+    const EM_SCROLLCARET: UINT = 0x00B7;
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const IDYES: i32 = 6;
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_WORDBREAK: u32 = 0x0010;
+    const ODS_SELECTED: u32 = 0x0001;
+    const ODS_DISABLED: u32 = 0x0004;
+
+    // Paleta oficial do Covil (COLORREF é 0x00BBGGRR)
+    const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+        r | (g << 8) | (b << 16)
+    }
+    const BG: u32 = rgb(0x08, 0x00, 0x10); // preto místico
+    const DEEP: u32 = rgb(0x20, 0x00, 0x40); // roxo profundo
+    const VIOLET: u32 = rgb(0xA0, 0x10, 0xF0);
+    const MAGENTA: u32 = rgb(0xE0, 0x00, 0xD5);
+    const GOLD: u32 = rgb(0xFF, 0xB5, 0x2E);
+    const LILAC: u32 = rgb(0xE8, 0xCF, 0xFF);
+    const WARM: u32 = rgb(0xFF, 0xF4, 0xE8);
+
+    static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+    static DIAG_HWND: AtomicUsize = AtomicUsize::new(0);
+    static LOG_HWND: AtomicUsize = AtomicUsize::new(0);
+    static LOG_TEXT: Mutex<String> = Mutex::new(String::new());
+    static PROTECTED: AtomicBool = AtomicBool::new(false);
+    static PROTECTION_DONE: AtomicBool = AtomicBool::new(false);
+    static BUTTON_HWNDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    static PAGE_CONTROLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    static BUILD_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static CURRENT_TAB: AtomicUsize = AtomicUsize::new(1);
+    static SCORE_HWND: AtomicUsize = AtomicUsize::new(0);
+    static RECO_HWND: AtomicUsize = AtomicUsize::new(0);
+    static CPU_BAR: AtomicUsize = AtomicUsize::new(0);
+    static CPU_LABEL: AtomicUsize = AtomicUsize::new(0);
+    static RAM_BAR: AtomicUsize = AtomicUsize::new(0);
+    static RAM_LABEL: AtomicUsize = AtomicUsize::new(0);
+    static DISK_BAR: AtomicUsize = AtomicUsize::new(0);
+    static DISK_LABEL: AtomicUsize = AtomicUsize::new(0);
+    static MON_INFO_HWND: AtomicUsize = AtomicUsize::new(0);
+    static STARTUP_LIST_HWND: AtomicUsize = AtomicUsize::new(0);
+    static STARTUP_DETAIL_HWND: AtomicUsize = AtomicUsize::new(0);
+    static STARTUP_ITEMS: Mutex<Vec<(String, String, String, bool)>> = Mutex::new(Vec::new());
+    static PROGRAMS_LIST_HWND: AtomicUsize = AtomicUsize::new(0);
+    static RESIDUES_LIST_HWND: AtomicUsize = AtomicUsize::new(0);
+    static PROGRAM_SEARCH_HWND: AtomicUsize = AtomicUsize::new(0);
+    static PROGRAM_DETAIL_HWND: AtomicUsize = AtomicUsize::new(0);
+    static PROGRAMS: Mutex<Vec<InstalledProgram>> = Mutex::new(Vec::new());
+    static DISPLAYED_PROGRAMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static RESIDUES: Mutex<Vec<Residue>> = Mutex::new(Vec::new());
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // (id do controle, ação, texto)
+    const BUTTONS: &[(usize, &str, &str)] = &[
+        (1001, "refresh", "Atualizar diagnóstico"),
+        (1010, "modo_live", "▶ Aplicar Modo Live"),
+        (1011, "reverter_live", "Reverter Modo Live"),
+        (1012, "open_focus", "Abrir “Não perturbe”"),
+        (1020, "clean_temp", "Limpar temporários"),
+        (1021, "empty_recycle", "Esvaziar Lixeira"),
+        (1022, "open_storage", "Sensor de Armazenamento"),
+        (1023, "open_disk_cleanup", "Limpeza de Disco"),
+        (1030, "power_high", "Energia: Alto desempenho"),
+        (1031, "power_balanced", "Energia: Equilibrado"),
+        (1032, "game_mode_on", "Ligar Modo de Jogo"),
+        (1033, "transparency_off", "Desligar transparência"),
+        (1034, "transparency_on", "Ligar transparência"),
+        (1035, "visual_performance", "Efeitos visuais p/ desempenho"),
+        (1036, "visual_default", "Efeitos visuais padrão"),
+        (1040, "open_startup", "Apps de inicialização"),
+        (1041, "open_task_manager", "Gerenciador de Tarefas"),
+        (1050, "flush_dns", "Limpar cache de DNS"),
+        (1051, "ping_test", "Testar ping"),
+        (1060, "restore_point", "Criar ponto de restauração"),
+        (1061, "sfc", "Verificar arquivos (SFC)"),
+        (1062, "open_update", "Windows Update"),
+        (1063, "open_defrag", "Otimizar unidades"),
+        (1064, "restart_admin", "Reiniciar como administrador"),
+        (900, "tab_otimizar", "Otimizar"),
+        (901, "tab_sistema", "Sistema e extras"),
+        (1070, "otimizacao_completa", "⚡ Otimização completa segura"),
+        (1071, "dvr_off", "Desligar gravação em 2º plano"),
+        (1072, "mouse_accel_off", "Desligar aceleração do mouse"),
+        (1073, "hags_on", "Ligar HAGS (GPU)"),
+        (1074, "widgets_off", "Desligar Widgets/Copilot"),
+        (1080, "system_info", "Info completa do PC"),
+        (1081, "disk_health", "Saúde do disco"),
+        (1082, "top_processes", "Processos que mais pesam"),
+        (1083, "list_startup", "Listar inicialização"),
+        (1084, "open_device_manager", "Gerenciador de Dispositivos"),
+        (1090, "dns_cloudflare", "DNS Cloudflare (1.1.1.1)"),
+        (1091, "dns_auto", "DNS automático"),
+        (902, "tab_monitor", "Monitor"),
+        (903, "tab_inicializacao", "Inicialização"),
+        (1100, "health_score", "Analisar saúde do PC"),
+        (1101, "benchmark", "🏁 Benchmark rápido"),
+        (1102, "analyze_cleanup", "Analisar limpeza"),
+        (1103, "clean_deep", "Limpeza profunda"),
+        (1104, "export_report", "Exportar relatório"),
+        (1110, "startup_refresh", "Atualizar lista"),
+        (1111, "startup_disable", "Desativar selecionado"),
+        (1112, "startup_enable", "Ativar selecionado"),
+        (904, "tab_desinstalar", "Desinstalar"),
+        (905, "tab_debloat", "Debloat e drivers"),
+        (1120, "programs_refresh", "Atualizar lista"),
+        (1121, "program_uninstall", "Desinstalar selecionado"),
+        (1122, "residues_scan", "Escanear resíduos"),
+        (1123, "residues_clean", "Limpar resíduos"),
+        (1124, "residues_clean_all", "Limpar tudo, incl. órfãs"),
+        (1125, "programs_filter", "Filtrar"),
+        (1130, "debloat_list", "Listar bloat instalado"),
+        (1131, "debloat_remove", "Remover bloat seguro"),
+        (1132, "telemetry_off", "Desligar telemetria/sugestões"),
+        (1133, "drivers_check", "Ver drivers"),
+        (1134, "winget_list", "Atualizações de apps"),
+        (1135, "winget_upgrade_all", "Atualizar todos os apps"),
+        (1136, "windows_update_scan", "Buscar Windows Update"),
+        (1137, "temperatures", "🌡 Medir temperaturas"),
+    ];
+
+    unsafe fn make_font(size: i32, bold: bool) -> HFONT {
+        CreateFontW(
+            -size, 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        )
+    }
+
+    unsafe fn control(
+        parent: HWND, class: &str, text: &str, style: u32,
+        x: i32, y: i32, w: i32, h: i32, id: usize, font: HFONT,
+    ) -> HWND {
+        let hwnd = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x, y, w, h,
+            parent,
+            id as *mut c_void,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        if !hwnd.is_null() && !font.is_null() {
+            SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+        }
+        let page = BUILD_PAGE.load(Ordering::SeqCst);
+        if page != 0 && !hwnd.is_null() {
+            if let Ok(mut list) = PAGE_CONTROLS.lock() {
+                list.push((page, hwnd as usize));
+            }
+            if page != CURRENT_TAB.load(Ordering::SeqCst) {
+                ShowWindow(hwnd, 0); // SW_HIDE
+            }
+        }
+        hwnd
+    }
+
+    unsafe fn button(parent: HWND, id: usize, text: &str, x: i32, y: i32, w: i32, font: HFONT) {
+        let hwnd = control(parent, "BUTTON", text, BS_OWNERDRAW | WS_TABSTOP, x, y, w, 34, id, font);
+        if let Ok(mut list) = BUTTON_HWNDS.lock() {
+            list.push((id, hwnd as usize));
+        }
+    }
+
+    /// Trava/destrava os botões de ação. O de atualizar diagnóstico (1001)
+    /// fica sempre livre: ele não mexe em nada.
+    fn set_action_buttons_enabled(enabled: bool) {
+        if let Ok(list) = BUTTON_HWNDS.lock() {
+            for (id, hwnd) in list.iter() {
+                if *id != 1001 && !(900..=905).contains(id) {
+                    unsafe { EnableWindow(*hwnd as HWND, if enabled { 1 } else { 0 }) };
+                }
+            }
+        }
+    }
+
+    fn set_page(page: usize) {
+        CURRENT_TAB.store(page, Ordering::SeqCst);
+        if let Ok(list) = PAGE_CONTROLS.lock() {
+            for (p, hwnd) in list.iter() {
+                unsafe { ShowWindow(*hwnd as HWND, if *p == page { 5 } else { 0 }) };
+            }
+        }
+        let main = MAIN_HWND.load(Ordering::SeqCst) as HWND;
+        if !main.is_null() {
+            unsafe { InvalidateRect(main, std::ptr::null(), 1) };
+        }
+    }
+
+    unsafe fn group(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, font: HFONT) {
+        control(parent, "BUTTON", text, BS_GROUPBOX, x, y, w, h, 0, font);
+    }
+
+    unsafe fn build_ui(parent: HWND) {
+        let title_font = make_font(28, true);
+        let font = make_font(15, false);
+        let small = make_font(14, false);
+
+        control(parent, "STATIC", "Otimizador do Covil", 0, 20, 12, 700, 38, 0, title_font);
+        control(
+            parent, "STATIC",
+            "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
+            0, 20, 50, 980, 34, 0, small,
+        );
+
+        // Diagnóstico (sempre visível)
+        group(parent, " Saúde deste PC ", 20, 88, 980, 112, font);
+        let diag = control(parent, "STATIC", "Lendo o Windows…", 0, 36, 114, 790, 80, 0, small);
+        DIAG_HWND.store(diag as usize, Ordering::SeqCst);
+        button(parent, 1001, "Atualizar diagnóstico", 838, 126, 146, small);
+
+        // Abas
+        button(parent, 900, "Otimizar", 20, 208, 118, font);
+        button(parent, 901, "Sistema e extras", 146, 208, 168, font);
+        button(parent, 902, "Monitor", 322, 208, 118, font);
+        button(parent, 903, "Inicialização", 448, 208, 158, font);
+        button(parent, 904, "Desinstalar", 614, 208, 138, font);
+        button(parent, 905, "Debloat e drivers", 760, 208, 178, font);
+        control(
+            parent, "STATIC",
+            "🛡 Ponto de restauração automático ao abrir, antes dos botões.",
+            0, 946, 208, 54, 40, 0, small,
+        );
+
+        // ---------------- Página 1: Otimizar ----------------
+        BUILD_PAGE.store(1, Ordering::SeqCst);
+
+        group(parent, " Modo Live — para jogo e live (reversível) ", 20, 252, 482, 122, font);
+        button(parent, 1010, "▶ Aplicar Modo Live", 36, 280, 216, font);
+        button(parent, 1011, "Reverter Modo Live", 262, 280, 216, font);
+        button(parent, 1012, "Abrir “Não perturbe”", 36, 324, 216, font);
+        control(parent, "STATIC", "Alto desempenho + Modo de Jogo,\ntransparência off e DNS limpo.", 0, 262, 324, 220, 40, 0, small);
+
+        group(parent, " Limpeza segura ", 518, 252, 482, 122, font);
+        button(parent, 1020, "Limpar temporários", 534, 280, 216, font);
+        button(parent, 1021, "Esvaziar Lixeira", 760, 280, 216, font);
+        button(parent, 1022, "Sensor de Armazenamento", 534, 324, 216, font);
+        button(parent, 1023, "Limpeza de Disco", 760, 324, 216, font);
+
+        group(parent, " Desempenho — um ajuste por vez, tudo reversível ", 20, 384, 482, 206, font);
+        let perf = [
+            (1030, "Energia: Alto desempenho"), (1031, "Energia: Equilibrado"),
+            (1032, "Ligar Modo de Jogo"), (1033, "Desligar transparência"),
+            (1034, "Ligar transparência"), (1035, "Efeitos visuais p/ desempenho"),
+            (1036, "Efeitos visuais padrão"),
+        ];
+        for (i, (id, text)) in perf.iter().enumerate() {
+            let x = if i % 2 == 0 { 36 } else { 262 };
+            let y = 412 + (i as i32 / 2) * 44;
+            button(parent, *id, text, x, y, 216, font);
+        }
+
+        group(parent, " Inicialização e consumo — você decide ", 518, 384, 482, 96, font);
+        button(parent, 1040, "Apps de inicialização", 534, 412, 216, font);
+        button(parent, 1041, "Gerenciador de Tarefas", 760, 412, 216, font);
+        control(parent, "STATIC", "Desligue só o que você reconhece. Na dúvida, não desligue.", 0, 534, 452, 440, 22, 0, small);
+
+        group(parent, " Rede ", 518, 490, 482, 100, font);
+        button(parent, 1050, "Limpar cache de DNS", 534, 518, 216, font);
+        button(parent, 1051, "Testar ping", 760, 518, 216, font);
+        control(parent, "STATIC", "Perda de pacotes no ping = problema de conexão, não de otimização.", 0, 534, 558, 440, 22, 0, small);
+
+        group(parent, " Manutenção oficial do Windows ", 20, 600, 980, 88, font);
+        button(parent, 1060, "Criar ponto de restauração", 36, 628, 182, font);
+        button(parent, 1064, "Reiniciar como administrador", 228, 628, 182, font);
+        button(parent, 1061, "Verificar arquivos (SFC)", 420, 628, 182, font);
+        button(parent, 1062, "Windows Update", 612, 628, 182, font);
+        button(parent, 1063, "Otimizar unidades", 804, 628, 182, font);
+
+        // ---------------- Página 2: Sistema e extras ----------------
+        BUILD_PAGE.store(2, Ordering::SeqCst);
+
+        group(parent, " Otimização completa e ajustes de jogo ", 20, 252, 980, 150, font);
+        control(
+            parent, "STATIC",
+            "Um clique no pacote seguro inteiro, ou cada ajuste separado. HAGS precisa de administrador e de reiniciar o PC.",
+            0, 36, 278, 940, 22, 0, small,
+        );
+        button(parent, 1070, "⚡ Otimização completa segura", 36, 306, 300, font);
+        button(parent, 1071, "Desligar gravação em 2º plano", 346, 306, 300, font);
+        button(parent, 1072, "Desligar aceleração do mouse", 656, 306, 300, font);
+        button(parent, 1073, "Ligar HAGS (GPU)", 36, 350, 300, font);
+        button(parent, 1074, "Desligar Widgets/Copilot", 346, 350, 300, font);
+        control(parent, "STATIC", "Gravação em 2º plano e aceleração do mouse são os dois vilões clássicos de FPS e mira.", 0, 656, 356, 300, 40, 0, small);
+
+        group(parent, " Sistema — enxergar antes de mexer ", 20, 412, 482, 178, font);
+        button(parent, 1080, "Info completa do PC", 36, 440, 216, font);
+        button(parent, 1081, "Saúde do disco", 262, 440, 216, font);
+        button(parent, 1082, "Processos que mais pesam", 36, 484, 216, font);
+        button(parent, 1083, "Listar inicialização", 262, 484, 216, font);
+        button(parent, 1084, "Gerenciador de Dispositivos", 36, 528, 216, font);
+        control(parent, "STATIC", "GPU, SSD, RAM, processos e\ndrivers — tudo no registro abaixo.", 0, 262, 528, 220, 40, 0, small);
+
+        group(parent, " Rede avançada ", 518, 412, 482, 178, font);
+        button(parent, 1090, "DNS Cloudflare (1.1.1.1)", 534, 440, 216, font);
+        button(parent, 1091, "DNS automático", 760, 440, 216, font);
+        control(
+            parent, "STATIC",
+            "DNS rápido ajuda site e jogo a resolver endereço; não baixa ping de partida. Precisa de administrador e dá para voltar ao automático aqui mesmo.",
+            0, 534, 484, 442, 62, 0, small,
+        );
+
+        group(parent, " Regras da casa ", 20, 600, 980, 88, font);
+        control(
+            parent, "STATIC",
+            "Nada aqui desativa antivírus, apaga arquivo pessoal ou “limpa registro”. Ajuste que precisa de administrador ou de reiniciar avisa antes. Se algo piorar, o ponto de restauração criado na abertura traz o Windows de volta.",
+            0, 36, 628, 948, 52, 0, small,
+        );
+
+        // ---------------- Página 3: Monitor ----------------
+        BUILD_PAGE.store(3, Ordering::SeqCst);
+
+        group(parent, " Monitor em tempo real ", 20, 252, 980, 190, font);
+        let bars = [
+            ("CPU", 286, &CPU_BAR, &CPU_LABEL),
+            ("Memória RAM", 330, &RAM_BAR, &RAM_LABEL),
+            ("Disco C: usado", 374, &DISK_BAR, &DISK_LABEL),
+        ];
+        for (label, y, bar_slot, label_slot) in bars {
+            control(parent, "STATIC", label, 0, 36, y + 2, 170, 22, 0, font);
+            let bar = control(parent, "msctls_progress32", "", 1, 214, y, 560, 22, 0, small);
+            unsafe {
+                SendMessageW(bar, PBM_SETRANGE32, 0, 100);
+                SendMessageW(bar, PBM_SETBARCOLOR, 0, MAGENTA as LPARAM);
+                SendMessageW(bar, PBM_SETBKCOLOR, 0, DEEP as LPARAM);
+            }
+            bar_slot.store(bar as usize, Ordering::SeqCst);
+            let value = control(parent, "STATIC", "—", 0, 790, y + 2, 190, 22, 0, font);
+            label_slot.store(value as usize, Ordering::SeqCst);
+        }
+        let mon_info = control(parent, "STATIC", "Lendo sensores…", 0, 36, 414, 940, 22, 0, small);
+        MON_INFO_HWND.store(mon_info as usize, Ordering::SeqCst);
+
+        group(parent, " Saúde do PC ", 20, 452, 980, 140, font);
+        let score_font = make_font(44, true);
+        let score = control(parent, "STATIC", "—/100", 0, 36, 488, 230, 60, 0, score_font);
+        SCORE_HWND.store(score as usize, Ordering::SeqCst);
+        let reco = control(
+            parent, "STATIC",
+            "A análise roda sozinha depois da proteção. A nota desconta disco cheio, temporários, inicialização lotada, tempo sem reiniciar e ajustes de jogo desligados.",
+            0, 280, 482, 700, 64, 0, small,
+        );
+        RECO_HWND.store(reco as usize, Ordering::SeqCst);
+        button(parent, 1100, "Analisar saúde do PC", 36, 548, 220, font);
+
+        button(parent, 1101, "🏁 Benchmark rápido", 20, 612, 232, font);
+        button(parent, 1102, "Analisar limpeza", 262, 612, 232, font);
+        button(parent, 1103, "Limpeza profunda", 504, 612, 232, font);
+        button(parent, 1104, "Exportar relatório", 746, 612, 232, font);
+        control(parent, "STATIC", "Benchmark mede CPU, memória e disco para comparar antes/depois. Relatório vai para a Área de Trabalho.", 0, 20, 654, 980, 22, 0, small);
+
+        // ---------------- Página 4: Inicialização ----------------
+        BUILD_PAGE.store(4, Ordering::SeqCst);
+
+        group(parent, " Programas que abrem junto com o Windows ", 20, 252, 980, 436, font);
+        control(
+            parent, "STATIC",
+            "Selecione e desative o que não precisa abrir junto. Nada é apagado: dá para reativar aqui mesmo. Clique duplo alterna.",
+            0, 36, 278, 940, 22, 0, small,
+        );
+        let list = control(
+            parent, "LISTBOX", "",
+            LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
+            36, 306, 640, 356, 1115, small,
+        );
+        STARTUP_LIST_HWND.store(list as usize, Ordering::SeqCst);
+        button(parent, 1110, "Atualizar lista", 692, 306, 268, font);
+        button(parent, 1111, "Desativar selecionado", 692, 350, 268, font);
+        button(parent, 1112, "Ativar selecionado", 692, 394, 268, font);
+        let detail = control(
+            parent, "STATIC",
+            "Carregando a lista…\n\nDica: antivírus, driver de vídeo/áudio e o que você usa todo dia ficam ligados. Launcher de jogo, atualizador e “helper” geralmente podem esperar você abrir na mão.",
+            0, 692, 448, 268, 200, 0, small,
+        );
+        STARTUP_DETAIL_HWND.store(detail as usize, Ordering::SeqCst);
+
+        // ---------------- Página 5: Desinstalar sem resíduo ----------------
+        BUILD_PAGE.store(5, Ordering::SeqCst);
+
+        group(parent, " Desinstalar sem deixar resíduo ", 20, 252, 980, 436, font);
+        control(parent, "STATIC", "Programas instalados:", 0, 36, 278, 300, 22, 0, font);
+        let search = control(parent, "EDIT", "", WS_BORDER, 344, 276, 180, 26, 0, small);
+        PROGRAM_SEARCH_HWND.store(search as usize, Ordering::SeqCst);
+        button(parent, 1125, "Filtrar", 532, 274, 64, small);
+        let programs = control(
+            parent, "LISTBOX", "",
+            LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
+            36, 306, 560, 196, 1126, small,
+        );
+        PROGRAMS_LIST_HWND.store(programs as usize, Ordering::SeqCst);
+        button(parent, 1120, "Atualizar lista", 612, 306, 364, font);
+        button(parent, 1121, "Desinstalar selecionado", 612, 350, 364, font);
+        let prog_detail = control(
+            parent, "STATIC",
+            "Selecione um programa. Ao desinstalar por aqui, o app roda o desinstalador oficial, espera terminar e já procura pasta, registro, atalho e inicialização que sobraram.",
+            0, 612, 394, 364, 108, 0, small,
+        );
+        PROGRAM_DETAIL_HWND.store(prog_detail as usize, Ordering::SeqCst);
+
+        control(parent, "STATIC", "Resíduos encontrados:", 0, 36, 510, 400, 22, 0, font);
+        let residues = control(
+            parent, "LISTBOX", "",
+            LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
+            36, 536, 560, 136, 1127, small,
+        );
+        RESIDUES_LIST_HWND.store(residues as usize, Ordering::SeqCst);
+        button(parent, 1122, "Escanear resíduos", 612, 536, 364, font);
+        button(parent, 1123, "Limpar resíduos", 612, 580, 176, font);
+        button(parent, 1124, "Limpar tudo, incl. órfãs", 796, 580, 180, font);
+        control(
+            parent, "STATIC",
+            "“Limpar resíduos” apaga o que é comprovadamente resto. Pasta órfã possível só sai no botão ao lado, depois de conferir a lista.",
+            0, 612, 624, 364, 48, 0, small,
+        );
+
+        // ---------------- Página 6: Debloat e drivers ----------------
+        BUILD_PAGE.store(6, Ordering::SeqCst);
+
+        group(parent, " Debloat — tirar o que veio de fábrica e ninguém pediu ", 20, 252, 980, 150, font);
+        button(parent, 1130, "Listar bloat instalado", 36, 286, 300, font);
+        button(parent, 1131, "Remover bloat seguro", 346, 286, 300, font);
+        button(parent, 1132, "Desligar telemetria/sugestões", 656, 286, 300, font);
+        control(
+            parent, "STATIC",
+            "Lista segura: Notícias, Clima, Clipchamp, Teams pessoal, Copilot, Solitaire, Spotify/TikTok/etc. de fábrica. Xbox, Game Bar, Loja, Terminal, Fotos e Calculadora ficam. Tudo pode voltar pela Microsoft Store.",
+            0, 36, 330, 940, 52, 0, small,
+        );
+
+        group(parent, " Drivers e atualizações ", 20, 412, 620, 178, font);
+        button(parent, 1133, "Ver drivers", 36, 446, 286, font);
+        button(parent, 1136, "Buscar Windows Update", 332, 446, 286, font);
+        button(parent, 1134, "Atualizações de apps", 36, 490, 286, font);
+        button(parent, 1135, "Atualizar todos os apps", 332, 490, 286, font);
+        control(
+            parent, "STATIC",
+            "Apps atualizam pelo winget oficial da Microsoft. Driver de GPU, pelo site da NVIDIA/AMD/Intel — programa que promete atualizar todos os drivers costuma instalar o errado.",
+            0, 36, 534, 586, 44, 0, small,
+        );
+
+        group(parent, " Temperaturas ", 656, 412, 344, 178, font);
+        button(parent, 1137, "🌡 Medir temperaturas", 672, 446, 312, font);
+        control(
+            parent, "STATIC",
+            "Mede o que o Windows expõe: zona térmica, GPU NVIDIA via nvidia-smi, uso de GPU e temperatura de disco. Sensor que o Windows não expõe, o app diz que não expõe — sem inventar número.",
+            0, 672, 490, 312, 88, 0, small,
+        );
+
+        BUILD_PAGE.store(0, Ordering::SeqCst);
+
+        // Registro (sempre visível)
+        control(parent, "STATIC", "Registro do que foi feito:", 0, 20, 700, 400, 22, 0, font);
+        let log = control(
+            parent, "EDIT",
+            "🛡 Criando/verificando o ponto de restauração de proteção… os botões ficam travados até terminar, para ninguém clicar em tudo sem proteção.",
+            ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
+            20, 724, 980, 96, 0, small,
+        );
+        LOG_HWND.store(log as usize, Ordering::SeqCst);
+        if let Ok(mut t) = LOG_TEXT.lock() {
+            *t = "🛡 Criando/verificando o ponto de restauração de proteção… os botões ficam travados até terminar, para ninguém clicar em tudo sem proteção.".into();
+        }
+    }
+
+    fn append_log(line: &str) {
+        let text = {
+            let mut guard = match LOG_TEXT.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if guard.starts_with("🛡 Criando") {
+                guard.clear();
+            }
+            if !guard.is_empty() {
+                guard.push_str("\r\n");
+            }
+            guard.push_str(&line.replace('\n', "\r\n"));
+            guard.clone()
+        };
+        let hwnd = LOG_HWND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowTextW(hwnd, wide(&text).as_ptr());
+                SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
+                SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+            }
+        }
+    }
+
+    fn refresh_diagnostic() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let text = diagnostic();
+            let boxed = Box::into_raw(Box::new(text)) as LPARAM;
+            unsafe {
+                PostMessageW(main as HWND, WM_APP_DIAG, 0, boxed);
+            }
+        });
+    }
+
+    fn start_auto_protection() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let (status, message) = auto_restore_point();
+            let payload = format!("{status}|{message}");
+            let boxed = Box::into_raw(Box::new(payload)) as LPARAM;
+            unsafe {
+                PostMessageW(main as HWND, WM_APP_PROTECTION, 0, boxed);
+            }
+        });
+    }
+
+    fn ft_to_u64(ft: FileTime) -> u64 {
+        ((ft.high as u64) << 32) | ft.low as u64
+    }
+
+    fn start_monitor() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let (mut prev_idle, mut prev_total) = (0u64, 0u64);
+            loop {
+                let payload = unsafe {
+                    let (mut idle, mut kernel, mut user) =
+                        (FileTime::default(), FileTime::default(), FileTime::default());
+                    GetSystemTimes(&mut idle, &mut kernel, &mut user);
+                    let idle_now = ft_to_u64(idle);
+                    let total_now = ft_to_u64(kernel) + ft_to_u64(user);
+                    let cpu = if prev_total > 0 && total_now > prev_total {
+                        let busy = (total_now - prev_total).saturating_sub(idle_now - prev_idle);
+                        (busy as f64 / (total_now - prev_total) as f64 * 100.0).round() as i64
+                    } else {
+                        0
+                    };
+                    prev_idle = idle_now;
+                    prev_total = total_now;
+
+                    let mut mem = MemoryStatusEx {
+                        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                        ..Default::default()
+                    };
+                    GlobalMemoryStatusEx(&mut mem);
+                    let ram_free_gb = mem.avail_phys as f64 / 1_073_741_824.0;
+                    let ram_total_gb = mem.total_phys as f64 / 1_073_741_824.0;
+
+                    let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+                    GetDiskFreeSpaceExW(
+                        wide("C:\\").as_ptr(),
+                        &mut free_avail,
+                        &mut total,
+                        &mut total_free,
+                    );
+                    let disk_used_pct = if total > 0 {
+                        ((total - total_free) as f64 / total as f64 * 100.0).round() as i64
+                    } else {
+                        0
+                    };
+                    let disk_free_gb = total_free as f64 / 1_073_741_824.0;
+                    let uptime_h = GetTickCount64() as f64 / 3_600_000.0;
+
+                    let mut procs = 0i64;
+                    let snap = CreateToolhelp32Snapshot(0x0000_0002, 0); // TH32CS_SNAPPROCESS
+                    if !snap.is_null() && snap as isize != -1 {
+                        let mut entry: ProcessEntry32W = std::mem::zeroed();
+                        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                        if Process32FirstW(snap, &mut entry) != 0 {
+                            procs += 1;
+                            while Process32NextW(snap, &mut entry) != 0 {
+                                procs += 1;
+                            }
+                        }
+                        CloseHandle(snap);
+                    }
+                    format!(
+                        "{}|{}|{:.1}|{:.0}|{}|{:.0}|{:.1}|{}",
+                        cpu.clamp(0, 100),
+                        mem.memory_load,
+                        ram_free_gb,
+                        ram_total_gb,
+                        disk_used_pct.clamp(0, 100),
+                        disk_free_gb,
+                        uptime_h,
+                        procs
+                    )
+                };
+                let boxed = Box::into_raw(Box::new(payload)) as LPARAM;
+                unsafe {
+                    PostMessageW(main as HWND, WM_APP_MONITOR, 0, boxed);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
+
+    fn load_startup_list() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let items = startup_items();
+            let boxed = Box::into_raw(Box::new(items)) as LPARAM;
+            unsafe {
+                PostMessageW(main as HWND, WM_APP_STARTUP, 0, boxed);
+            }
+        });
+    }
+
+    fn load_programs() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let programs = installed_programs();
+            let boxed = Box::into_raw(Box::new(programs)) as LPARAM;
+            unsafe {
+                PostMessageW(main as HWND, WM_APP_PROGRAMS, 0, boxed);
+            }
+        });
+    }
+
+    fn fill_programs_list(filter: &str) {
+        let list = PROGRAMS_LIST_HWND.load(Ordering::SeqCst) as HWND;
+        if list.is_null() {
+            return;
+        }
+        let filter = filter.to_lowercase();
+        unsafe {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        }
+        let mut displayed: Vec<usize> = Vec::new();
+        if let Ok(programs) = PROGRAMS.lock() {
+            for (i, prog) in programs.iter().enumerate() {
+                if !filter.is_empty()
+                    && !prog.name.to_lowercase().contains(&filter)
+                    && !prog.publisher.to_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                displayed.push(i);
+                let text = if prog.size_mb > 0.0 {
+                    format!("{}  ·  {}  ·  {:.0} MB", prog.name, prog.version, prog.size_mb)
+                } else {
+                    format!("{}  ·  {}", prog.name, prog.version)
+                };
+                unsafe {
+                    SendMessageW(list, LB_ADDSTRING, 0, wide(&text).as_ptr() as LPARAM);
+                }
+            }
+        }
+        if let Ok(mut stored) = DISPLAYED_PROGRAMS.lock() {
+            *stored = displayed;
+        }
+    }
+
+    fn selected_program() -> Option<InstalledProgram> {
+        let list = PROGRAMS_LIST_HWND.load(Ordering::SeqCst) as HWND;
+        let sel = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) };
+        if sel < 0 {
+            return None;
+        }
+        let index = DISPLAYED_PROGRAMS
+            .lock()
+            .ok()
+            .and_then(|d| d.get(sel as usize).copied())?;
+        PROGRAMS.lock().ok().and_then(|p| p.get(index).cloned())
+    }
+
+    fn fill_residues_list() {
+        let list = RESIDUES_LIST_HWND.load(Ordering::SeqCst) as HWND;
+        if list.is_null() {
+            return;
+        }
+        unsafe {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        }
+        if let Ok(residues) = RESIDUES.lock() {
+            if residues.is_empty() {
+                unsafe {
+                    SendMessageW(
+                        list,
+                        LB_ADDSTRING,
+                        0,
+                        wide("Nenhum resíduo na lista. Desinstale algo por aqui ou escaneie.").as_ptr()
+                            as LPARAM,
+                    );
+                }
+            }
+            for (_, label, _) in residues.iter() {
+                unsafe {
+                    SendMessageW(list, LB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+                }
+            }
+        }
+    }
+
+    fn run_action_async(action: &'static str) {
+        append_log(&format!("… executando: {action}"));
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let result = do_action(action);
+            let boxed = Box::into_raw(Box::new(result)) as LPARAM;
+            unsafe {
+                PostMessageW(main as HWND, WM_APP_LOG, 0, boxed);
+            }
+        });
+    }
+
+    extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_CREATE => {
+                    MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
+                    build_ui(hwnd);
+                    // Proteção primeiro: botões travados até o ponto de
+                    // restauração automático ser criado/verificado.
+                    set_action_buttons_enabled(false);
+                    refresh_diagnostic();
+                    start_auto_protection();
+                    start_monitor();
+                    load_startup_list();
+                    load_programs();
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                WM_COMMAND => {
+                    let id = w & 0xFFFF;
+                    if id == 1126 {
+                        if let Some(prog) = selected_program() {
+                            let detail = PROGRAM_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
+                            if !detail.is_null() {
+                                let text = format!(
+                                    "{}\nVersão: {}\nFabricante: {}\nTamanho: {:.0} MB\nPasta: {}",
+                                    prog.name,
+                                    prog.version,
+                                    prog.publisher,
+                                    prog.size_mb,
+                                    if prog.install_location.is_empty() {
+                                        "não informada"
+                                    } else {
+                                        &prog.install_location
+                                    }
+                                );
+                                SetWindowTextW(detail, wide(&text.replace('\n', "\r\n")).as_ptr());
+                            }
+                        }
+                        return 0;
+                    }
+                    if id == 1115 {
+                        // LBN_SELCHANGE=1 mostra detalhe; LBN_DBLCLK=2 alterna
+                        let notify = (w >> 16) & 0xFFFF;
+                        let list = STARTUP_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                        let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        let item = STARTUP_ITEMS
+                            .lock()
+                            .ok()
+                            .and_then(|items| items.get(sel as usize).cloned());
+                        if let Some((name, location, command, enabled)) = item {
+                            let detail = STARTUP_DETAIL_HWND.load(Ordering::SeqCst) as HWND;
+                            if !detail.is_null() {
+                                let text = format!(
+                                    "{name}\nEstado: {}\nLocal: {location}\nComando: {command}",
+                                    if enabled { "LIGADO" } else { "DESLIGADO" }
+                                );
+                                SetWindowTextW(detail, wide(&text.replace('\n', "\r\n")).as_ptr());
+                            }
+                            if notify == 2 {
+                                append_log(&toggle_startup(&name, &location, !enabled));
+                                load_startup_list();
+                            }
+                        }
+                        return 0;
+                    }
+                    if let Some((_, action, _)) = BUTTONS.iter().find(|(bid, _, _)| *bid == id) {
+                        if *action == "tab_otimizar" {
+                            set_page(1);
+                        } else if *action == "tab_sistema" {
+                            set_page(2);
+                        } else if *action == "tab_monitor" {
+                            set_page(3);
+                        } else if *action == "tab_inicializacao" {
+                            set_page(4);
+                        } else if *action == "tab_desinstalar" {
+                            set_page(5);
+                        } else if *action == "tab_debloat" {
+                            set_page(6);
+                        } else if *action == "programs_refresh" {
+                            append_log("… atualizando lista de programas instalados");
+                            load_programs();
+                        } else if *action == "programs_filter" {
+                            let search = PROGRAM_SEARCH_HWND.load(Ordering::SeqCst) as HWND;
+                            let mut buf = [0u16; 128];
+                            let len = GetWindowTextW(search, buf.as_mut_ptr(), 128);
+                            let filter = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+                            fill_programs_list(&filter);
+                        } else if *action == "program_uninstall" {
+                            match selected_program() {
+                                Some(prog) => {
+                                    let question = format!(
+                                        "Desinstalar “{}” {} por aqui?\n\nRoda o desinstalador oficial, espera terminar e procura o resíduo que sobrar (pasta, registro, atalho, inicialização) para você limpar sem deixar rastro.\n\nO ponto de restauração da abertura protege o Windows, mas dado do programa apagado pelo desinstalador não volta.",
+                                        prog.name, prog.version
+                                    );
+                                    let answer = MessageBoxW(
+                                        hwnd,
+                                        wide(&question).as_ptr(),
+                                        wide("Otimizador do Covil").as_ptr(),
+                                        MB_YESNO | MB_ICONWARNING,
+                                    );
+                                    if answer == IDYES {
+                                        append_log(&format!(
+                                            "… desinstalando “{}” — se abrir assistente, conclua nele; o app espera terminar",
+                                            prog.name
+                                        ));
+                                        set_action_buttons_enabled(false);
+                                        let main = MAIN_HWND.load(Ordering::SeqCst);
+                                        std::thread::spawn(move || {
+                                            let (message, residues) = uninstall_program(&prog);
+                                            let boxed = Box::into_raw(Box::new((message, residues)))
+                                                as LPARAM;
+                                            PostMessageW(
+                                                main as HWND,
+                                                WM_APP_UNINSTALL_DONE,
+                                                0,
+                                                boxed,
+                                            );
+                                        });
+                                    } else {
+                                        append_log("Desinstalação cancelada. Nada foi feito.");
+                                    }
+                                }
+                                None => append_log("Selecione um programa da lista primeiro."),
+                            }
+                        } else if *action == "residues_scan" {
+                            append_log("… escaneando resíduos de desinstalações antigas (entradas quebradas, atalhos, inicialização e pastas órfãs)");
+                            set_action_buttons_enabled(false);
+                            let main = MAIN_HWND.load(Ordering::SeqCst);
+                            std::thread::spawn(move || {
+                                let residues = scan_general_residues();
+                                let boxed = Box::into_raw(Box::new(residues)) as LPARAM;
+                                PostMessageW(main as HWND, WM_APP_RESIDUES, 0, boxed);
+                            });
+                        } else if *action == "residues_clean" || *action == "residues_clean_all" {
+                            let include_orphans = *action == "residues_clean_all";
+                            let residues = RESIDUES
+                                .lock()
+                                .map(|r| r.clone())
+                                .unwrap_or_default();
+                            if residues.is_empty() {
+                                append_log("Nenhum resíduo na lista. Escaneie ou desinstale algo por aqui primeiro.");
+                            } else {
+                                let question = format!(
+                                    "Apagar {} resíduo(s) da lista{}?\n\nConfira a lista antes: pasta de programa desinstalado pode guardar configuração/save que você queira manter.",
+                                    residues.len(),
+                                    if include_orphans {
+                                        ", incluindo as pastas órfãs possíveis"
+                                    } else {
+                                        " (pastas órfãs possíveis ficam)"
+                                    }
+                                );
+                                let answer = MessageBoxW(
+                                    hwnd,
+                                    wide(&question).as_ptr(),
+                                    wide("Otimizador do Covil").as_ptr(),
+                                    MB_YESNO | MB_ICONWARNING,
+                                );
+                                if answer == IDYES {
+                                    append_log(&clean_residues(&residues, include_orphans));
+                                    if let Ok(mut stored) = RESIDUES.lock() {
+                                        stored.retain(|(kind, _, _)| {
+                                            kind == "orfa" && !include_orphans
+                                        });
+                                    }
+                                    fill_residues_list();
+                                    load_programs();
+                                } else {
+                                    append_log("Limpeza de resíduos cancelada. Nada foi apagado.");
+                                }
+                            }
+                        } else if *action == "startup_refresh" {
+                            append_log("… atualizando lista de inicialização");
+                            load_startup_list();
+                        } else if *action == "startup_disable" || *action == "startup_enable" {
+                            let list = STARTUP_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                            let sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                            let item = STARTUP_ITEMS
+                                .lock()
+                                .ok()
+                                .and_then(|items| items.get(sel as usize).cloned());
+                            match item {
+                                Some((name, location, _, _)) => {
+                                    append_log(&toggle_startup(
+                                        &name,
+                                        &location,
+                                        *action == "startup_enable",
+                                    ));
+                                    load_startup_list();
+                                }
+                                None => append_log("Selecione um programa da lista primeiro."),
+                            }
+                        } else if *action == "refresh" {
+                            let diag = DIAG_HWND.load(Ordering::SeqCst) as HWND;
+                            if !diag.is_null() {
+                                SetWindowTextW(diag, wide("Lendo o Windows…").as_ptr());
+                            }
+                            refresh_diagnostic();
+                        } else if *action == "restart_admin" {
+                            // Síncrono: espera o UAC; se abrir elevado, fecha esta janela.
+                            append_log("… pedindo administrador para reabrir protegido");
+                            let result = do_action(action);
+                            let opened = result.starts_with('✓');
+                            append_log(&result);
+                            if opened {
+                                PostQuitMessage(0);
+                            }
+                        } else {
+                            // Sem proteção, ação que mexe no sistema exige
+                            // confirmação extra, junto da confirmação normal.
+                            let mut question: Option<String> = confirm_text(action).map(|t| t.to_string());
+                            if is_modifying(action)
+                                && PROTECTION_DONE.load(Ordering::SeqCst)
+                                && !PROTECTED.load(Ordering::SeqCst)
+                            {
+                                let warn = "⚠ Você está SEM ponto de restauração de proteção.\nO ideal é “Reiniciar como administrador” (em Manutenção) antes de mexer.\nContinuar mesmo assim?";
+                                question = Some(match question {
+                                    Some(q) => format!("{warn}\n\n{q}"),
+                                    None => warn.to_string(),
+                                });
+                            }
+                            match question {
+                                Some(text) => {
+                                    let answer = MessageBoxW(
+                                        hwnd,
+                                        wide(&text).as_ptr(),
+                                        wide("Otimizador do Covil").as_ptr(),
+                                        MB_YESNO | MB_ICONWARNING,
+                                    );
+                                    if answer == IDYES {
+                                        run_action_async(action);
+                                    } else {
+                                        append_log("Cancelado por você. Nada foi feito.");
+                                    }
+                                }
+                                None => run_action_async(action),
+                            }
+                        }
+                    }
+                    0
+                }
+                WM_APP_LOG => {
+                    let text = Box::from_raw(l as *mut String);
+                    if let Some(rest) = text.strip_prefix("SCORE|") {
+                        let mut lines = rest.lines();
+                        let score = lines.next().unwrap_or("—").trim().to_string();
+                        let reco: Vec<&str> = lines.collect();
+                        let score_hwnd = SCORE_HWND.load(Ordering::SeqCst) as HWND;
+                        if !score_hwnd.is_null() {
+                            SetWindowTextW(score_hwnd, wide(&format!("{score}/100")).as_ptr());
+                        }
+                        let reco_hwnd = RECO_HWND.load(Ordering::SeqCst) as HWND;
+                        if !reco_hwnd.is_null() {
+                            SetWindowTextW(
+                                reco_hwnd,
+                                wide(&reco.join("\r\n")).as_ptr(),
+                            );
+                        }
+                        append_log(&format!(
+                            "Saúde do PC: {score}/100\n{}",
+                            reco.join("\n")
+                        ));
+                        refresh_diagnostic();
+                        return 0;
+                    }
+                    if text.contains("Ponto de restauração criado") {
+                        PROTECTED.store(true, Ordering::SeqCst);
+                        mark_protected_cache();
+                    }
+                    append_log(&text);
+                    refresh_diagnostic();
+                    0
+                }
+                WM_APP_PROTECTION => {
+                    let payload = Box::from_raw(l as *mut String);
+                    let message = payload.splitn(2, '|').nth(1).unwrap_or(&payload).to_string();
+                    if payload.starts_with("ELEVATE|") {
+                        // Cria o ponto de verdade: pede UAC sozinho, sem
+                        // depender de o usuário achar o botão certo.
+                        append_log(&message);
+                        let result = do_action("restart_admin");
+                        if result.starts_with('✓') {
+                            append_log(&result);
+                            PostQuitMessage(0);
+                        } else {
+                            append_log("⚠ Elevação recusada: o app continua SEM ponto de restauração. Ações que mexem no sistema vão pedir confirmação extra. Para proteger, feche e abra de novo aprovando o pedido, ou use “Reiniciar como administrador”.");
+                            PROTECTED.store(false, Ordering::SeqCst);
+                            PROTECTION_DONE.store(true, Ordering::SeqCst);
+                            set_action_buttons_enabled(true);
+                            run_action_async("health_score");
+                        }
+                    } else {
+                        let protected = payload.starts_with("OK|");
+                        PROTECTED.store(protected, Ordering::SeqCst);
+                        PROTECTION_DONE.store(true, Ordering::SeqCst);
+                        append_log(&message);
+                        set_action_buttons_enabled(true);
+                        run_action_async("health_score");
+                    }
+                    0
+                }
+                WM_APP_DIAG => {
+                    let text = Box::from_raw(l as *mut String);
+                    let diag = DIAG_HWND.load(Ordering::SeqCst) as HWND;
+                    if !diag.is_null() {
+                        SetWindowTextW(diag, wide(&text.replace('\n', "\r\n")).as_ptr());
+                    }
+                    0
+                }
+                WM_APP_MONITOR => {
+                    let payload = Box::from_raw(l as *mut String);
+                    let f: Vec<&str> = payload.split('|').collect();
+                    if f.len() == 8 {
+                        let set_bar = |bar: &AtomicUsize, label: &AtomicUsize, pct: &str, text: String| {
+                            let bar_hwnd = bar.load(Ordering::SeqCst) as HWND;
+                            if !bar_hwnd.is_null() {
+                                SendMessageW(bar_hwnd, PBM_SETPOS, pct.parse::<usize>().unwrap_or(0), 0);
+                            }
+                            let label_hwnd = label.load(Ordering::SeqCst) as HWND;
+                            if !label_hwnd.is_null() {
+                                SetWindowTextW(label_hwnd, wide(&text).as_ptr());
+                            }
+                        };
+                        set_bar(&CPU_BAR, &CPU_LABEL, f[0], format!("{}%", f[0]));
+                        set_bar(
+                            &RAM_BAR,
+                            &RAM_LABEL,
+                            f[1],
+                            format!("{}% · {} GB livres", f[1], f[2]),
+                        );
+                        set_bar(
+                            &DISK_BAR,
+                            &DISK_LABEL,
+                            f[4],
+                            format!("{}% · {} GB livres", f[4], f[5]),
+                        );
+                        let info = MON_INFO_HWND.load(Ordering::SeqCst) as HWND;
+                        if !info.is_null() {
+                            SetWindowTextW(
+                                info,
+                                wide(&format!(
+                                    "RAM total {} GB · ligado há {} h sem reiniciar · {} processos rodando agora",
+                                    f[3], f[6], f[7]
+                                ))
+                                .as_ptr(),
+                            );
+                        }
+                    }
+                    0
+                }
+                WM_APP_STARTUP => {
+                    let items = Box::from_raw(l as *mut Vec<(String, String, String, bool)>);
+                    let list = STARTUP_LIST_HWND.load(Ordering::SeqCst) as HWND;
+                    if !list.is_null() {
+                        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+                        for (name, _, _, enabled) in items.iter() {
+                            let text = format!(
+                                "[{}] {name}",
+                                if *enabled { "LIGADO" } else { "DESLIGADO" }
+                            );
+                            SendMessageW(list, LB_ADDSTRING, 0, wide(&text).as_ptr() as LPARAM);
+                        }
+                    }
+                    if let Ok(mut stored) = STARTUP_ITEMS.lock() {
+                        *stored = *items;
+                    }
+                    0
+                }
+                WM_APP_PROGRAMS => {
+                    let programs = Box::from_raw(l as *mut Vec<InstalledProgram>);
+                    let count = programs.len();
+                    if let Ok(mut stored) = PROGRAMS.lock() {
+                        *stored = *programs;
+                    }
+                    fill_programs_list("");
+                    append_log(&format!("{count} programa(s) instalado(s) na aba Desinstalar."));
+                    0
+                }
+                WM_APP_RESIDUES => {
+                    let residues = Box::from_raw(l as *mut Vec<Residue>);
+                    let count = residues.len();
+                    if let Ok(mut stored) = RESIDUES.lock() {
+                        *stored = *residues;
+                    }
+                    fill_residues_list();
+                    set_action_buttons_enabled(true);
+                    append_log(&format!(
+                        "Escaneamento pronto: {count} resíduo(s) encontrado(s). Confira a lista na aba Desinstalar antes de limpar."
+                    ));
+                    0
+                }
+                WM_APP_UNINSTALL_DONE => {
+                    let (message, residues) =
+                        *Box::from_raw(l as *mut (String, Vec<Residue>));
+                    if let Ok(mut stored) = RESIDUES.lock() {
+                        *stored = residues;
+                    }
+                    fill_residues_list();
+                    set_action_buttons_enabled(true);
+                    append_log(&message);
+                    load_programs();
+                    refresh_diagnostic();
+                    0
+                }
+                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                    let hdc = w as HDC;
+                    SetTextColor(hdc, LILAC);
+                    SetBkMode(hdc, 1); // TRANSPARENT
+                    CreateSolidBrush(BG) as LRESULT
+                }
+                WM_DRAWITEM => {
+                    let item = &*(l as *const DrawItemStruct);
+                    let pressed = item.item_state & ODS_SELECTED != 0;
+                    let disabled = item.item_state & ODS_DISABLED != 0;
+                    let tab_active = (900..=905).contains(&item.ctl_id)
+                        && CURRENT_TAB.load(Ordering::SeqCst) == (item.ctl_id as usize - 899);
+                    let fill = CreateSolidBrush(if disabled {
+                        BG
+                    } else if pressed || tab_active {
+                        MAGENTA
+                    } else {
+                        DEEP
+                    });
+                    FillRect(item.h_dc, &item.rc_item, fill);
+                    DeleteObject(fill);
+                    let border = CreateSolidBrush(if disabled { DEEP } else if pressed { GOLD } else { VIOLET });
+                    FrameRect(item.h_dc, &item.rc_item, border);
+                    DeleteObject(border);
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(item.hwnd_item, buf.as_mut_ptr(), 256);
+                    SetTextColor(item.h_dc, if disabled { rgb(0x8A, 0x7A, 0x9E) } else { WARM });
+                    SetBkMode(item.h_dc, 1);
+                    let mut rect = item.rc_item;
+                    DrawTextW(
+                        item.h_dc,
+                        buf.as_ptr(),
+                        len,
+                        &mut rect,
+                        DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+                    );
+                    1
+                }
+                _ => DefWindowProcW(hwnd, msg, w, l),
+            }
+        }
+    }
+
+    pub fn run() {
+        unsafe {
+            let icc = InitCommonControlsEx {
+                size: std::mem::size_of::<InitCommonControlsEx>() as u32,
+                icc: 0x0000_0020, // ICC_PROGRESS_CLASS
+            };
+            InitCommonControlsEx(&icc);
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("OtimizadorDoCovilRust");
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: LoadIconW(instance, 1usize as LPCWSTR),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as LPCWSTR),
+                hbr_background: CreateSolidBrush(BG),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("Otimizador do Covil").as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                i32::MIN, i32::MIN, 1040, 880,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide("Não consegui abrir a janela do Otimizador do Covil.").as_ptr(),
+                    wide("Otimizador do Covil").as_ptr(),
+                    MB_ICONWARNING,
+                );
+                return;
+            }
+            let icon = LoadIconW(instance, 1usize as LPCWSTR);
+            if !icon.is_null() {
+                SendMessageW(hwnd, 0x0080, 1, icon as LPARAM); // WM_SETICON ICON_BIG
+                SendMessageW(hwnd, 0x0080, 0, icon as LPARAM); // WM_SETICON ICON_SMALL
+            }
+            ShowWindow(hwnd, 5); // SW_SHOW
+            UpdateWindow(hwnd);
+            let mut msg = Msg {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    win::run();
+    #[cfg(not(windows))]
+    {
+        // Fora do Windows serve só para conferir a lógica; o app é para Windows.
+        println!("Otimizador do Covil (Rust nativo) — aplicativo para Windows.");
+        println!("{}", diagnostic());
+    }
+}

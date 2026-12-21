@@ -1,0 +1,103 @@
+# Otimizador do Covil — Rust nativo (Windows)
+
+Aplicativo **só de otimização do Windows**, com a identidade visual do Covil,
+agora em **Rust nativo**: janela própria do Windows, **sem abrir navegador**
+e **sem Electron**.
+
+## Por que Rust e não Electron
+
+Electron carrega um Chromium inteiro junto: instalador de 80–150 MB e
+centenas de MB de RAM para mostrar botões. Este app é Rust com interface
+Win32 direta e **zero dependências externas**: executável de poucos
+centenas de KB e consumo mínimo. Para um otimizador, seria ironia o app
+ser o programa mais pesado do PC.
+
+## Como instalar
+
+1. Rode `OtimizadorDoCovil-Instalador.exe`.
+2. Ele instala em `C:\Program Files\OtimizadorDoCovil`, cria atalho no
+   Menu Iniciar e desinstalador em Configurações → Aplicativos.
+3. Se o SmartScreen avisar (app sem assinatura paga):
+   **Mais informações → Executar assim mesmo**.
+
+Quem preferir não instalar pode usar o `OtimizadorDoCovil.exe` portátil
+que vai junto no zip: dois cliques e abre a janela, sem navegador.
+
+## Proteção automática ao abrir
+
+Assim que o aplicativo abre, antes de liberar qualquer botão de ação, ele
+**cria um ponto de restauração** (ou reaproveita um das últimas 24h, que é o
+limite do próprio Windows). Os botões ficam travados até isso terminar, para
+ninguém clicar em tudo sem proteção.
+
+Criar ponto de restauração exige administrador — então, se o app foi aberto
+sem elevação e não há ponto recente, ele **pede a elevação automaticamente**
+(UAC) e reabre como administrador para criar o ponto de verdade, sem depender
+de clique em botão nenhum. Nas aberturas seguintes dentro de 24h ele sabe que
+já está protegido e não pede de novo. Só se você recusar o pedido do Windows
+é que ele continua sem proteção, avisando com clareza e pedindo confirmação
+extra antes de qualquer ação que mexe no sistema.
+
+## O que faz
+
+- **Diagnóstico**: RAM, disco do Windows, temporários, tempo sem reiniciar,
+  Modo de Jogo, transparência, inicialização e plano de energia, com alertas.
+- **Modo Live** (reversível): Alto desempenho + Modo de Jogo + transparência
+  desligada + DNS limpo, com botão de reverter.
+- **Limpeza segura**: temporários com mais de 1 dia (em uso é ignorado),
+  Lixeira só com confirmação, atalhos oficiais de armazenamento.
+- **Desempenho um por um**: energia, Modo de Jogo, transparência e efeitos
+  visuais, sempre com caminho de volta.
+- **Rede**: limpar cache de DNS e teste de ping.
+- **Manutenção oficial**: ponto de restauração, SFC, Windows Update,
+  otimizar unidades.
+- **Aba Sistema e extras**: otimização completa segura em um clique,
+  desligar gravação em segundo plano (Game DVR), desligar aceleração do
+  mouse, ligar HAGS, desligar Widgets/Copilot, info completa do PC
+  (GPU/SSD/RAM/placa-mãe), saúde do disco, processos que mais pesam, lista
+  da inicialização, Gerenciador de Dispositivos e troca de DNS
+  (Cloudflare/automático).
+- **Aba Monitor**: CPU, RAM e disco em tempo real (barras atualizando a cada
+  segundo), processos rodando, tempo sem reiniciar, **nota de saúde do PC
+  (0–100) com recomendações** analisada automaticamente ao abrir,
+  **benchmark rápido** de CPU/memória/disco para comparar antes/depois,
+  **análise de limpeza** por categoria com tamanhos, **limpeza profunda**
+  e **exportar relatório** para a Área de Trabalho.
+- **Aba Inicialização**: lista dentro do próprio app com estado de cada
+  programa; desativar/ativar pelo mecanismo oficial do Windows
+  (StartupApproved), sem apagar nada, com clique duplo para alternar.
+- **Aba Desinstalar**: lista de programas instalados com filtro; desinstala
+  pelo desinstalador oficial esperando terminar e **procura o resíduo que
+  sobrou** (pasta de instalação, pastas em AppData/ProgramData, chaves de
+  registro, atalhos e inicialização) para limpar sem deixar rastro.
+  **Escanear resíduos** acha resto de desinstalações antigas: entradas de
+  desinstalação quebradas, inicialização quebrada, atalhos quebrados e
+  pastas órfãs prováveis (marcadas para conferir; só apagam no botão
+  específico). Limpeza com trava de caminho: só apaga dentro das áreas
+  permitidas.
+- **Aba Debloat e drivers**: listar/remover bloatware pré-instalado da lista
+  segura, desligar telemetria/sugestões, verificar drivers com problema e
+  datas dos principais, atualizações de apps pelo winget (listar/atualizar
+  todos), busca do Windows Update e **temperaturas/sensores** honestos
+  (zona térmica, GPU NVIDIA via nvidia-smi, uso de GPU, temperatura de
+  disco; sensor que o Windows não expõe é dito, não inventado).
+- **Ícone próprio** do Lutino (mago + gato preto + círculo mágico dourado)
+  no executável, no instalador, nos atalhos e na barra de tarefas.
+
+Antes da primeira alteração, o estado anterior é salvo em
+`%LOCALAPPDATA%\OtimizadorDoCovil\backup-otimizador.json`.
+
+## O que não faz (de propósito)
+
+Não desativa antivírus/Defender, não apaga arquivo pessoal, não “limpa
+registro”, não promete ganho de FPS e não instala nada além dele mesmo.
+
+## Código-fonte e compilação
+
+Fonte completo em `codigo-fonte/` (um único `src/main.rs`, sem crates
+externas). Compilar para Windows:
+
+```
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```

@@ -1,0 +1,16 @@
+[package]
+name = "otimizador-do-covil"
+version = "1.4.0"
+edition = "2021"
+description = "Otimizador do Covil - aplicativo nativo Windows em Rust, sem navegador e sem Electron"
+license = "MIT"
+
+# Zero dependências externas: só a biblioteca padrão do Rust + Win32.
+# É isso que deixa o .exe pequeno e leve de verdade.
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
