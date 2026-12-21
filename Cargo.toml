@@ -1,6 +1,6 @@
 [package]
 name = "otimizador-do-covil"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Otimizador do Covil - aplicativo nativo Windows em Rust, sem navegador e sem Electron"
 license = "MIT"

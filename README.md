@@ -12,6 +12,11 @@ Win32 direta e **zero dependências externas**: executável de poucos
 centenas de KB e consumo mínimo. Para um otimizador, seria ironia o app
 ser o programa mais pesado do PC.
 
+Limpar resíduo em área do sistema (registro HKLM, Program Files,
+ProgramData) pede administrador (UAC) na hora da limpeza, mesmo que o app
+tenha aberto sem elevação pelo cache de proteção; o que falhar continua na
+lista para tentar de novo, com o motivo no registro.
+
 Janela **redimensionável e maximizável**: o layout acompanha o tamanho,
 com mínimo de 920×780. A nota de saúde mostra os motivos com o desconto de
 cada um, no registro e na aba Monitor.

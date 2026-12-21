@@ -1194,7 +1194,6 @@ fn scan_program_residues(prog: &InstalledProgram) -> Vec<Residue> {
     for hive in ["HKCU", "HKLM"] {
         if !prog.publisher.is_empty() && normalize(&prog.publisher) != "microsoft" {
             reg_candidates.push(format!(r"{hive}\Software\{}\{}", prog.publisher, prog.name));
-            reg_candidates.push(format!(r"{hive}\Software\{}", prog.publisher));
         }
         reg_candidates.push(format!(r"{hive}\Software\{}", prog.name));
     }
@@ -1361,10 +1360,53 @@ foreach($pasta in $pastas){
     residues
 }
 
+/// Este resíduo precisa de administrador para apagar?
+fn residue_needs_admin(kind: &str, target: &str) -> bool {
+    let t = target.to_lowercase();
+    match kind {
+        "registro" => t.starts_with("hklm") || t.starts_with("hkey_local_machine"),
+        "inicializacao" => t.starts_with("hklm") || t.starts_with("hkey_local_machine"),
+        _ => {
+            t.starts_with("c:\\program files")
+                || t.starts_with("c:\\programdata")
+                || t.starts_with("c:\\users\\public")
+                || t.starts_with("c:\\windows")
+        }
+    }
+}
+
+fn delete_path_force(path: &PathBuf) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    // PowerShell com -Force apaga também arquivo somente-leitura.
+    let script = format!(
+        "Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction Stop",
+        ps_quote(&path.to_string_lossy())
+    );
+    match run_ps(&script) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // Segunda tentativa pela biblioteca padrão.
+            let fallback = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            match fallback {
+                Ok(()) => Ok(()),
+                Err(_) => Err(e),
+            }
+        }
+    }
+}
+
 /// Apaga os resíduos listados, com trava de segurança nos caminhos.
-fn clean_residues(residues: &[Residue], include_orphans: bool) -> String {
+/// Devolve (mensagem, resíduos que ficaram: falhas e órfãs mantidas).
+fn clean_residues(residues: &[Residue], include_orphans: bool) -> (String, Vec<Residue>) {
     let mut done = 0usize;
     let mut failed: Vec<String> = Vec::new();
+    let mut remaining: Vec<Residue> = Vec::new();
     let mut skipped_orphans = 0usize;
     let allowed_roots: Vec<PathBuf> = [
         "ProgramFiles",
@@ -1378,60 +1420,110 @@ fn clean_residues(residues: &[Residue], include_orphans: bool) -> String {
     .filter_map(|v| std::env::var(v).ok())
     .map(PathBuf::from)
     .collect();
+    let protected_exact = [
+        "c:\\",
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+        "c:\\users",
+        "c:\\users\\public",
+    ];
 
-    for (kind, label, target) in residues {
+    for residue in residues {
+        let (kind, label, target) = residue;
         if kind == "orfa" && !include_orphans {
             skipped_orphans += 1;
+            remaining.push(residue.clone());
             continue;
         }
         let result: Result<(), String> = match kind.as_str() {
             "pasta" | "orfa" => {
                 let path = PathBuf::from(target);
+                let lower = target.to_lowercase();
                 let inside = allowed_roots
                     .iter()
                     .any(|root| path.starts_with(root) && path != *root);
-                if !inside {
+                // Pasta de instalação pode ficar em outro disco (D:\Jogos\...):
+                // libera se não for raiz nem pasta do sistema.
+                let deep_enough = path.components().count() >= 2;
+                let protected = protected_exact.contains(&lower.trim_end_matches('\\'))
+                    || lower.starts_with("c:\\windows\\");
+                if protected || !deep_enough {
+                    Err("caminho protegido do sistema, não apaguei".into())
+                } else if inside || deep_enough {
+                    delete_path_force(&path)
+                } else {
                     Err("caminho fora das áreas permitidas, não apaguei".into())
-                } else if path.exists() {
-                    std::fs::remove_dir_all(&path).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
                 }
             }
-            "atalho" | "arquivo" => {
-                let path = PathBuf::from(target);
-                if path.exists() {
-                    std::fs::remove_file(&path).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
-                }
-            }
+            "atalho" | "arquivo" => delete_path_force(&PathBuf::from(target)),
             "registro" => {
-                if target.contains("CurrentVersion\\Uninstall")
-                    || target.starts_with("HKCU\\Software\\")
-                    || target.starts_with("HKLM\\Software\\")
-                {
+                let t = target.to_lowercase();
+                let allowed = t.contains("currentversion\\uninstall")
+                    || t.starts_with("hkcu\\software\\")
+                    || t.starts_with("hklm\\software\\")
+                    || t.starts_with("hkey_current_user\\software\\")
+                    || t.starts_with("hkey_local_machine\\software\\");
+                if allowed {
                     run_cmd("reg", &["delete", target, "/f"]).map(|_| ())
                 } else {
                     Err("chave fora das áreas permitidas, não apaguei".into())
                 }
             }
             "inicializacao" => {
-                // alvo: "HKCU\...\Run|Nome" ou "Startup|Nome"
+                // alvo: "HKCU\...\Run|Nome", "HKU\<SID>\...\Run|Nome" ou "Startup|Nome"
                 let mut parts = target.splitn(2, '|');
                 let location = parts.next().unwrap_or("");
                 let name = parts.next().unwrap_or("");
-                if location.starts_with("HKCU") || location.starts_with("HKLM") {
+                let loc_lower = location.to_lowercase();
+                if loc_lower.starts_with("hkcu")
+                    || loc_lower.starts_with("hklm")
+                    || loc_lower.starts_with("hku\\")
+                    || loc_lower.starts_with("hkey_")
+                {
                     run_cmd("reg", &["delete", location, "/v", name, "/f"]).map(|_| ())
+                } else if loc_lower.contains("startup") {
+                    // Item da pasta Inicializar: apaga o atalho com esse nome.
+                    let mut deleted = false;
+                    let mut folders: Vec<PathBuf> = Vec::new();
+                    if let Ok(appdata) = std::env::var("APPDATA") {
+                        folders.push(PathBuf::from(appdata).join(
+                            "Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                        ));
+                    }
+                    folders.push(PathBuf::from(
+                        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
+                    ));
+                    for folder in folders {
+                        if let Ok(entries) = std::fs::read_dir(&folder) {
+                            for entry in entries.flatten() {
+                                let file_name = entry.file_name().to_string_lossy().to_string();
+                                if normalize(&file_name).contains(&normalize(name)) {
+                                    if delete_path_force(&entry.path()).is_ok() {
+                                        deleted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if deleted {
+                        Ok(())
+                    } else {
+                        Err("atalho não encontrado na pasta Inicializar".into())
+                    }
                 } else {
-                    Err("item da pasta Inicializar: apague o atalho manualmente".into())
+                    Err(format!("local de inicialização não reconhecido: {location}"))
                 }
             }
             _ => Err("tipo desconhecido".into()),
         };
         match result {
             Ok(()) => done += 1,
-            Err(e) => failed.push(format!("• {label} — {e}")),
+            Err(e) => {
+                failed.push(format!("• {label} — {e}"));
+                remaining.push(residue.clone());
+            }
         }
     }
     let mut msg = format!("🧹 Resíduos limpos: {done} item(ns) apagado(s).");
@@ -1441,9 +1533,89 @@ fn clean_residues(residues: &[Residue], include_orphans: bool) -> String {
         ));
     }
     if !failed.is_empty() {
-        msg.push_str(&format!("\nNão deu para apagar:\n{}", failed.join("\n")));
+        msg.push_str(&format!(
+            "\nNão deu para apagar {} item(ns) (continuam na lista para tentar de novo):\n{}",
+            failed.len(),
+            failed.join("\n")
+        ));
     }
-    msg
+    (msg, remaining)
+}
+
+/// Limpa resíduos que exigem administrador: relança o próprio app elevado
+/// (UAC) em modo ajudante, espera terminar e traz o resultado.
+fn run_elevated_residue_clean(
+    residues: &[Residue],
+    include_orphans: bool,
+) -> Result<(String, Vec<Residue>), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let temp = std::env::temp_dir().join(format!(
+        "otimizador-covil-residuos-{}.txt",
+        std::process::id()
+    ));
+    let mut content = String::new();
+    for (kind, label, target) in residues {
+        content.push_str(&format!(
+            "{}\t{}\t{}\n",
+            kind,
+            label.replace(['\t', '\n'], " "),
+            target
+        ));
+    }
+    std::fs::write(&temp, content).map_err(|e| e.to_string())?;
+    let script = format!(
+        "$p=Start-Process -FilePath {} -ArgumentList '--limpar-residuos',{},'{}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \"codigo=$($p.ExitCode)\"",
+        ps_quote(&exe.to_string_lossy()),
+        ps_quote(&temp.to_string_lossy()),
+        if include_orphans { "1" } else { "0" }
+    );
+    run_ps(&script).map_err(|e| {
+        format!("Não consegui elevar para limpar (UAC recusado?): {e}")
+    })?;
+    let result_path = format!("{}.resultado", temp.to_string_lossy());
+    let remaining_path = format!("{}.restantes", temp.to_string_lossy());
+    let message = std::fs::read_to_string(&result_path)
+        .map_err(|_| "O ajudante elevado não devolveu resultado.".to_string())?;
+    let mut remaining: Vec<Residue> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&remaining_path) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.splitn(3, '\t').collect();
+            if f.len() == 3 {
+                remaining.push((f[0].into(), f[1].into(), f[2].into()));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temp);
+    let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(&remaining_path);
+    Ok((message, remaining))
+}
+
+/// Modo ajudante elevado: --limpar-residuos <arquivo> <0|1>
+fn residue_helper_mode() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 4 || args[1] != "--limpar-residuos" {
+        return false;
+    }
+    let file = &args[2];
+    let include_orphans = args[3] == "1";
+    let mut residues: Vec<Residue> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(file) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.splitn(3, '\t').collect();
+            if f.len() == 3 {
+                residues.push((f[0].into(), f[1].into(), f[2].into()));
+            }
+        }
+    }
+    let (message, remaining) = clean_residues(&residues, include_orphans);
+    let _ = std::fs::write(format!("{file}.resultado"), message);
+    let mut rest = String::new();
+    for (kind, label, target) in &remaining {
+        rest.push_str(&format!("{kind}\t{label}\t{target}\n"));
+    }
+    let _ = std::fs::write(format!("{file}.restantes"), rest);
+    true
 }
 
 /// Desinstala pelo desinstalador oficial do programa, espera terminar e
@@ -1541,7 +1713,8 @@ fn confirm_text(id: &str) -> Option<&'static str> {
 mod win {
     use super::{
         auto_restore_point, clean_residues, confirm_text, diagnostic, do_action, installed_programs,
-        is_modifying, mark_protected_cache, scan_general_residues, startup_items, toggle_startup,
+        is_admin, is_modifying, mark_protected_cache, residue_needs_admin,
+        run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
         uninstall_program, InstalledProgram, Residue,
     };
     use std::ffi::c_void;
@@ -2690,14 +2863,43 @@ mod win {
                                     MB_YESNO | MB_ICONWARNING,
                                 );
                                 if answer == IDYES {
-                                    append_log(&clean_residues(&residues, include_orphans));
-                                    if let Ok(mut stored) = RESIDUES.lock() {
-                                        stored.retain(|(kind, _, _)| {
-                                            kind == "orfa" && !include_orphans
+                                    let needs_admin = residues.iter().any(|(kind, _, target)| {
+                                        residue_needs_admin(kind, target)
+                                    });
+                                    if needs_admin && !is_admin() {
+                                        append_log("Parte desses resíduos fica em área do sistema (registro HKLM, Program Files/ProgramData). Pedindo administrador (UAC) para limpar de verdade…");
+                                        set_action_buttons_enabled(false);
+                                        let main = MAIN_HWND.load(Ordering::SeqCst);
+                                        std::thread::spawn(move || {
+                                            let (message, remaining) =
+                                                match run_elevated_residue_clean(
+                                                    &residues,
+                                                    include_orphans,
+                                                ) {
+                                                    Ok(result) => result,
+                                                    Err(e) => (e, residues),
+                                                };
+                                            let boxed = Box::into_raw(Box::new((
+                                                message, remaining,
+                                            )))
+                                                as LPARAM;
+                                            PostMessageW(
+                                                main as HWND,
+                                                WM_APP_UNINSTALL_DONE,
+                                                0,
+                                                boxed,
+                                            );
                                         });
+                                    } else {
+                                        let (message, remaining) =
+                                            clean_residues(&residues, include_orphans);
+                                        append_log(&message);
+                                        if let Ok(mut stored) = RESIDUES.lock() {
+                                            *stored = remaining;
+                                        }
+                                        fill_residues_list();
+                                        load_programs();
                                     }
-                                    fill_residues_list();
-                                    load_programs();
                                 } else {
                                     append_log("Limpeza de resíduos cancelada. Nada foi apagado.");
                                 }
@@ -3045,6 +3247,9 @@ mod win {
 }
 
 fn main() {
+    if residue_helper_mode() {
+        return;
+    }
     #[cfg(windows)]
     win::run();
     #[cfg(not(windows))]
