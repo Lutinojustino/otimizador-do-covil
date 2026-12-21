@@ -256,43 +256,57 @@ const EDGE_REMOVE_PS: &str = r#"
 $ErrorActionPreference='SilentlyContinue'
 $lines=@()
 $edgeDir="${env:ProgramFiles(x86)}\Microsoft\Edge"
-$edgeExe="$edgeDir\Application\msedge.exe"
+$edgeApp="$edgeDir\Application"
+$edgeExe="$edgeApp\msedge.exe"
+# Trava anti-retorno primeiro: mesmo se a remoção precisar de reinício,
+# o atualizador já fica proibido de reinstalar o navegador (só ele,
+# pelo GUID; o WebView2 continua atualizando).
+$pol='HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate'
+New-Item $pol -Force | Out-Null
+New-ItemProperty $pol -Name 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty $pol -Name 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty 'HKLM:\SOFTWARE\Microsoft\EdgeUpdate' -Name 'DoNotUpdateToEdgeWithChromium' -Value 1 -PropertyType DWord -Force | Out-Null
+$lines+='Trava anti-retorno aplicada (política do EdgeUpdate só para o navegador; WebView2 intacto).'
 if(Test-Path $edgeExe){
-  $setup=Get-ChildItem "$edgeDir\Application\*\Installer\setup.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+  $setup=Get-ChildItem "$edgeApp\*\Installer\setup.exe" | Sort-Object FullName -Descending | Select-Object -First 1
   Stop-Process -Name msedge -Force -ErrorAction SilentlyContinue
   if($setup){
     $p=Start-Process $setup.FullName -ArgumentList '--uninstall','--system-level','--verbose-logging','--force-uninstall' -Wait -PassThru
     $lines+="Desinstalador oficial do Edge rodou (código $($p.ExitCode))."
     Start-Sleep -Seconds 3
   }
-  if(Test-Path $edgeExe){
-    # Recusou mesmo forçado: para os serviços de atualização do Edge e
-    # apaga a pasta do navegador. EdgeWebView/EdgeCore ficam: outros
-    # programas dependem deles.
-    Stop-Service edgeupdate,edgeupdatem -Force -ErrorAction SilentlyContinue
-    Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue
-    & takeown.exe /f "$edgeDir\Application" /r /d y | Out-Null
-    & icacls.exe "$edgeDir\Application" /grant Administradores:F /t /q | Out-Null
-    Remove-Item "$edgeDir\Application" -Recurse -Force -ErrorAction SilentlyContinue
-    if(Test-Path $edgeExe){ $lines+='A pasta do Edge resistiu à remoção. Reinicie o PC e tente de novo pelo mesmo botão.' }
-    else{ $lines+='Pasta do navegador Edge removida.' }
-  }
-} else {
-  $lines+='O Microsoft Edge já não estava instalado.'
 }
-# Trava anti-retorno: política do EdgeUpdate só para o navegador Edge
-# (GUID dele), sem tocar no WebView2, que continua atualizando.
-$pol='HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate'
-New-Item $pol -Force | Out-Null
-New-ItemProperty $pol -Name 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
-New-ItemProperty $pol -Name 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' -Value 0 -PropertyType DWord -Force | Out-Null
-New-ItemProperty 'HKLM:\SOFTWARE\Microsoft\EdgeUpdate' -Name 'DoNotUpdateToEdgeWithChromium' -Value 1 -PropertyType DWord -Force | Out-Null
-$lines+='Trava anti-retorno aplicada: o atualizador do Edge está proibido por política de reinstalar o navegador (o WebView2 segue atualizando normalmente).'
 if(Test-Path $edgeExe){
-  $lines+='Resultado: Edge AINDA presente. Nada foi fingido — tente de novo após reiniciar.'
+  # Recusou mesmo forçado (caso real: código 93 e pasta resistindo).
+  # Desliga os serviços/tarefas de atualização do Edge, toma posse da
+  # pasta pelo SID de administradores (sem depender do idioma) e apaga.
+  foreach($svc in 'edgeupdate','edgeupdatem'){
+    Stop-Service $svc -Force -ErrorAction SilentlyContinue
+    Set-Service $svc -StartupType Disabled -ErrorAction SilentlyContinue
+  }
+  Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTaskMachine*' -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
+  Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue
+  & takeown.exe /f $edgeApp /r /d y | Out-Null
+  & icacls.exe $edgeApp /grant '*S-1-5-32-544:F' /t /q | Out-Null
+  Remove-Item $edgeApp -Recurse -Force -ErrorAction SilentlyContinue
+  if(-not (Test-Path $edgeExe)){ $lines+='Pasta do navegador Edge removida à força.' }
+}
+if(Test-Path $edgeExe){
+  # Arquivo em uso não apaga com o Windows aberto: agenda a remoção
+  # para o próximo logon, como SYSTEM, antes de qualquer programa
+  # segurar a pasta. A tarefa se apaga sozinha depois de rodar.
+  $cmd="Stop-Service edgeupdate,edgeupdatem -Force -ErrorAction SilentlyContinue; Stop-Process -Name msedge,MicrosoftEdgeUpdate -Force -ErrorAction SilentlyContinue; takeown.exe /f '$edgeApp' /r /d y | Out-Null; icacls.exe '$edgeApp' /grant '*S-1-5-32-544:F' /t /q | Out-Null; Remove-Item '$edgeApp' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'CovilRemoverEdge' -Confirm:`$false -ErrorAction SilentlyContinue"
+  $action=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -Command `"$cmd`""
+  $trigger=New-ScheduledTaskTrigger -AtLogOn
+  $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
+  Register-ScheduledTask -TaskName 'CovilRemoverEdge' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+  $lines+='A pasta do Edge está em uso e não apagou com o Windows aberto. Remoção agendada para o próximo logon (tarefa CovilRemoverEdge, roda uma vez e se apaga).'
+  $lines+='>>> REINICIE O PC e faça login: o Edge some nessa entrada. Depois abra o Otimizador e confira na aba Desinstalar.'
 } else {
+  Remove-Item 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge' -Recurse -Force -ErrorAction SilentlyContinue
   $lines+='Resultado: Microsoft Edge removido e retorno automático travado.'
-  $lines+='Aviso honesto: uma atualização grande de recursos do Windows pode ignorar a trava e trazer o Edge de volta. Se voltar, é só clicar neste botão de novo.'
+  $lines+='Aviso honesto: atualização grande de recursos do Windows pode ignorar a trava e trazer o Edge de volta. Se voltar, um clique neste botão resolve de novo.'
 }
 $lines -join "`n"
 "#;
@@ -3101,7 +3115,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.6.1", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.6.2", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
