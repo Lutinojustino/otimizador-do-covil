@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Otimizador do Covil</title>
+<style>
+:root{--bg:#080010;--deep:#200040;--violet:#A010F0;--magenta:#E000D5;--gold:#F0A060;--gold2:#FFB52E;--lilac:#E8CFFF;--warm:#FFF4E8}
+*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,system-ui,Arial,sans-serif;background:radial-gradient(900px 500px at 80% -10%,#3a0070 0,transparent 60%),var(--bg);color:var(--warm)}
+.wrap{max-width:1060px;margin:0 auto;padding:24px 18px 48px}
+header{display:flex;gap:18px;align-items:center;margin:8px 0 22px}
+header img{width:84px;height:84px;border-radius:50%;object-fit:cover;border:2px solid var(--gold2);box-shadow:0 0 28px #a010f088}
+h1{margin:0;font-size:34px;letter-spacing:.2px}h1 span{color:var(--gold2)}
+.sub{color:var(--lilac);margin:6px 0 0;max-width:720px;line-height:1.45}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.card{background:linear-gradient(160deg,#1c0038,#10001f);border:1px solid #5b1a9e;border-radius:18px;padding:18px;box-shadow:0 10px 30px #0008}
+.card h2{margin:0 0 6px;font-size:20px}.card p{color:var(--lilac);line-height:1.45;margin:6px 0 14px}
+.wide{grid-column:1/-1}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
+.stat{background:#0d001c;border:1px solid #43157a;border-radius:12px;padding:12px}
+.stat b{display:block;font-size:19px;color:#fff;word-break:break-word}.stat span{color:var(--lilac);font-size:13px}
+.bar{height:10px;background:#2a0a4a;border-radius:99px;overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--violet),var(--magenta));width:0}
+.btns{display:flex;flex-wrap:wrap;gap:10px}
+button{border:1px solid #7b2bd6;background:#2a0052;color:var(--warm);padding:11px 15px;border-radius:12px;font-size:15px;cursor:pointer;min-height:46px}
+button:hover{border-color:var(--magenta)}button:disabled{opacity:.55;cursor:wait}
+button.primary{background:linear-gradient(90deg,var(--violet),var(--magenta));border:0;font-weight:700}
+button.gold{background:linear-gradient(90deg,#b96a1e,var(--gold2));color:#241100;border:0;font-weight:700}
+button.danger{border-color:#a33}
+.tag{display:inline-block;font-size:12px;padding:3px 9px;border-radius:99px;border:1px solid #7b2bd6;color:var(--lilac);margin-bottom:8px}
+.warn{border-left:4px solid var(--gold2);background:#2a1800;padding:12px 14px;border-radius:10px;color:#ffe3b3;line-height:1.45;margin:10px 0}
+#log{white-space:pre-wrap;background:#05000d;border:1px solid #43157a;border-radius:14px;padding:14px;min-height:92px;color:var(--lilac);line-height:1.5;font-size:14px}
+.ok{color:#8dffb0}.err{color:#ff9db1}
+small{color:var(--lilac);line-height:1.5;display:block;margin-top:10px}
+@media(max-width:560px){h1{font-size:27px}header{align-items:flex-start}header img{width:64px;height:64px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+<img src="avatar.jpg" alt="Lutino, o Mago Caótico">
+<div>
+<h1>Otimizador <span>do Covil</span> 🔮</h1>
+<p class="sub">Só otimização do Windows, com a identidade do Covil. Sem FPS milagroso, sem desativar antivírus e sem mexer em registro obscuro: limpeza segura, ajustes reversíveis e manutenção oficial do Windows.</p>
+</div>
+</header>
+
+<div class="grid">
+<section class="card wide">
+<span class="tag">Diagnóstico</span>
+<h2>Saúde deste PC</h2>
+<p id="sysline">Lendo o Windows…</p>
+<div class="stats" id="stats"></div>
+<div id="alerts"></div>
+<div class="btns"><button class="primary" onclick="loadSystem()">Atualizar diagnóstico</button></div>
+</section>
+
+<section class="card wide">
+<span class="tag">Para jogo e live</span>
+<h2>Modo Live</h2>
+<p>Um clique aplica: plano de energia em <b>Alto desempenho</b>, <b>Modo de Jogo</b> ligado, <b>transparência</b> desligada e <b>cache de DNS</b> limpo. Antes da primeira mudança, o app salva o estado anterior em <b>backup-otimizador.json</b>, ao lado do programa.</p>
+<div class="btns">
+<button class="gold" data-action="modo_live">Aplicar Modo Live</button>
+<button data-action="reverter_live">Reverter Modo Live</button>
+<button data-action="open_focus">Abrir “Não perturbe”</button>
+</div>
+</section>
+
+<section class="card">
+<span class="tag">Seguro</span>
+<h2>Limpeza</h2>
+<p>Temporários com mais de 1 dia; arquivo em uso é ignorado, nunca forçado. Lixeira só esvazia com sua confirmação.</p>
+<div class="btns">
+<button class="primary" data-action="clean_temp" data-confirm="Limpar arquivos temporários com mais de 1 dia? Arquivos recentes e em uso serão mantidos.">Limpar temporários</button>
+<button class="danger" data-action="empty_recycle" data-confirm="Esvaziar a Lixeira agora? Isso apaga de vez o que está nela.">Esvaziar Lixeira</button>
+<button data-action="open_storage">Sensor de Armazenamento</button>
+<button data-action="open_disk_cleanup">Limpeza de Disco</button>
+</div>
+</section>
+
+<section class="card">
+<span class="tag">Reversível</span>
+<h2>Desempenho</h2>
+<p>Ajustes um por um, para você saber exatamente o que mudou. Tudo aqui dá para voltar.</p>
+<div class="btns">
+<button data-action="power_high">Energia: Alto desempenho</button>
+<button data-action="power_balanced">Energia: Equilibrado</button>
+<button data-action="game_mode_on">Ligar Modo de Jogo</button>
+<button data-action="transparency_off">Desligar transparência</button>
+<button data-action="transparency_on">Ligar transparência</button>
+<button data-action="visual_performance">Efeitos visuais p/ desempenho</button>
+<button data-action="visual_default">Efeitos visuais padrão</button>
+</div>
+</section>
+
+<section class="card">
+<span class="tag">Você decide</span>
+<h2>Inicialização e consumo</h2>
+<p>Programa abrindo junto com o Windows pesa mais que qualquer “tweak”. O app abre as telas oficiais e <b>você</b> desliga só o que reconhece.</p>
+<div class="btns">
+<button data-action="open_startup">Apps de inicialização</button>
+<button data-action="open_task_manager">Gerenciador de Tarefas</button>
+</div>
+</section>
+
+<section class="card">
+<span class="tag">Rede</span>
+<h2>Conexão</h2>
+<p>Limpar DNS ajuda em erro de endereço. O ping mostra perda e latência sem inventar diagnóstico.</p>
+<div class="btns">
+<button data-action="flush_dns">Limpar cache de DNS</button>
+<button data-action="ping_test">Testar ping</button>
+</div>
+</section>
+
+<section class="card wide">
+<span class="tag">Manutenção oficial</span>
+<h2>Antes de mexer mais fundo</h2>
+<p>Ponto de restauração primeiro. Verificação de arquivos (SFC) pede administrador e demora alguns minutos — só quando houver erro de verdade, não por rotina.</p>
+<div class="btns">
+<button class="primary" data-action="restore_point" data-confirm="Criar um ponto de restauração agora? Pode pedir permissão de administrador.">Criar ponto de restauração</button>
+<button data-action="sfc" data-confirm="Abrir a verificação de arquivos do Windows (SFC)? Vai pedir administrador e demora alguns minutos.">Verificar arquivos (SFC)</button>
+<button data-action="open_update">Windows Update</button>
+<button data-action="open_defrag">Otimizar unidades</button>
+</div>
+</section>
+
+<section class="card wide">
+<h2>Registro do que foi feito</h2>
+<div id="log">Nada executado ainda nesta sessão.</div>
+<small>O que este app não faz: não desativa Windows Defender/antivírus, não apaga arquivo pessoal, não “limpa registro”, não promete ganho de FPS e não instala nada. Se o PC está lento de verdade, o diagnóstico acima e o Gerenciador de Tarefas mostram o culpado antes de qualquer ajuste.</small>
+</section>
+</div>
+</div>
+
+<script>
+const logEl=document.getElementById('log');
+let firstLog=true;
+function log(text,cls){
+  if(firstLog){logEl.textContent='';firstLog=false}
+  const line=document.createElement('div');
+  if(cls)line.className=cls;
+  line.textContent=new Date().toLocaleTimeString('pt-BR')+' — '+text;
+  logEl.prepend(line);
+}
+function stat(value,label,percent){
+  const bar=percent===undefined?'':'<div class="bar"><i style="width:'+Math.max(0,Math.min(100,percent))+'%"></i></div>';
+  return '<div class="stat"><b>'+value+'</b><span>'+label+'</span>'+bar+'</div>';
+}
+async function loadSystem(){
+  const line=document.getElementById('sysline'),stats=document.getElementById('stats'),alerts=document.getElementById('alerts');
+  line.textContent='Lendo o Windows…';alerts.innerHTML='';
+  try{
+    const s=await (await fetch('/api/system')).json();
+    if(s.error){line.textContent=s.error;return}
+    line.textContent=s.hostname+' · '+s.os+' · '+s.cpu;
+    const ramUsed=s.ramTotalGB?((s.ramTotalGB-s.ramFreeGB)/s.ramTotalGB*100):undefined;
+    const diskUsed=s.diskTotalGB?((s.diskTotalGB-s.diskFreeGB)/s.diskTotalGB*100):undefined;
+    stats.innerHTML=
+      stat(s.ramTotalGB?s.ramFreeGB+' GB livres':'—','Memória RAM'+(s.ramTotalGB?' de '+s.ramTotalGB+' GB':''),ramUsed)+
+      stat(s.diskTotalGB?s.diskFreeGB+' GB livres':'—','Disco do Windows'+(s.diskTotalGB?' de '+s.diskTotalGB+' GB':''),diskUsed)+
+      stat(s.tempMB+' MB','Arquivos temporários')+
+      stat(s.uptimeHours+' h','Ligado sem reiniciar')+
+      stat(s.gameMode,'Modo de Jogo')+
+      stat(s.transparency,'Transparência')+
+      stat(s.startupCount,'Programas na inicialização')+
+      stat(s.powerPlan.replace(/.*\(([^)]*)\).*/,'$1'),'Plano de energia');
+    const notes=[];
+    if(s.diskTotalGB && s.diskFreeGB/s.diskTotalGB<0.15)notes.push('Disco do Windows com menos de 15% livre: isso trava atualização e deixa tudo lento. Limpe temporários/Lixeira e veja o Sensor de Armazenamento.');
+    if(s.tempMB>500)notes.push('Mais de 500 MB de temporários: vale limpar na seção Limpeza.');
+    if(s.uptimeHours>72)notes.push('PC ligado há mais de 3 dias sem reiniciar. Reiniciar de verdade (não só fechar a tampa) resolve muita lentidão boba.');
+    if(s.startupCount>15)notes.push('Muita coisa na inicialização ('+s.startupCount+'). Revise os Apps de inicialização e desligue só o que você reconhece.');
+    if(s.demo)notes.push('Demonstração fora do Windows: os números reais aparecem ao abrir o .exe no seu PC.');
+    alerts.innerHTML=notes.map(n=>'<div class="warn">'+n+'</div>').join('');
+  }catch(e){line.textContent='Não consegui ler o diagnóstico. Feche e abra o app de novo.'}
+}
+document.querySelectorAll('[data-action]').forEach(btn=>{
+  btn.addEventListener('click',async()=>{
+    const confirmText=btn.dataset.confirm;
+    if(confirmText && !confirm(confirmText))return;
+    const original=btn.textContent;
+    btn.disabled=true;btn.textContent='Trabalhando…';
+    try{
+      const r=await (await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:btn.dataset.action})})).json();
+      log((r.ok?'✓ ':'✗ ')+r.title+': '+r.message+(r.detail?'\n'+r.detail:''),r.ok?'ok':'err');
+      if(r.ok)loadSystem();
+    }catch(e){log('✗ Falha ao falar com o app. Feche e abra de novo.','err')}
+    btn.disabled=false;btn.textContent=original;
+  });
+});
+loadSystem();
+</script>
+</body>
+</html>
