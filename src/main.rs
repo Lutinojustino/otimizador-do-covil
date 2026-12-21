@@ -305,6 +305,7 @@ fn action_needs_admin(id: &str) -> bool {
             | "hags_on"
             | "restore_point"
             | "clean_deep"
+            | "widgets_off"
     )
 }
 
@@ -533,7 +534,9 @@ fn do_action(id: &str) -> String {
             );
             match (a, b) {
                 (Ok(_), Ok(_)) => ok("Widgets/Copilot fora da barra de tarefas", "menos coisa rodando e chamando atenção. Reversível nas Configurações da barra de tarefas."),
-                (Err(e), _) | (_, Err(e)) => fail("Widgets/Copilot", &e),
+                (Ok(_), Err(_)) => ok("Widgets fora da barra de tarefas", "o botão do Copilot o Windows protegeu nesta versão; desligue em Configurações → Personalização → Barra de tarefas se ele aparecer."),
+                (Err(_), Ok(_)) => ok("Copilot fora da barra de tarefas", "o ícone de Widgets/Notícias o Windows protegeu nesta versão; desligue em Configurações → Personalização → Barra de tarefas."),
+                (Err(e), Err(_)) => fail("Widgets/Copilot", &e),
             }
         }
         "otimizacao_completa" => {
