@@ -1785,7 +1785,114 @@ foreach($pasta in $pastas){
             }
         }
     }
+
+    // Pastas de jogo na Steam sem manifesto: o jogo foi desinstalado (ou
+    // nunca terminou de instalar) e a pasta ficou ocupando disco. Quem
+    // está instalado tem appmanifest_*.acf com "installdir" apontando
+    // para a pasta; sem manifesto, não está instalado.
+    residues.extend(steam_orphan_folders(&ignored));
     residues
+}
+
+/// Valor entre aspas depois de uma chave num arquivo .acf/.vdf da Steam:
+/// `"installdir"  "Cyberpunk 2077"` -> `Cyberpunk 2077`.
+fn vdf_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let quoted_key = format!("\"{key}\"");
+    let after_key = &text[text.find(&quoted_key)? + quoted_key.len()..];
+    let start = after_key.find('"')? + 1;
+    let end = after_key[start..].find('"')? + start;
+    Some(&after_key[start..end])
+}
+
+/// Todas as bibliotecas Steam: a principal e as do libraryfolders.vdf.
+fn steam_library_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(base) = std::env::var(var) {
+            let steam = PathBuf::from(base).join("Steam");
+            if steam.join("steamapps").is_dir() && !roots.contains(&steam) {
+                roots.push(steam);
+            }
+        }
+    }
+    let mut extra: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            let mut rest = text.as_str();
+            while let Some(pos) = rest.find("\"path\"") {
+                rest = &rest[pos..];
+                match vdf_value(rest, "path") {
+                    Some(path) => {
+                        // No .vdf o caminho vem com barra dupla escapada.
+                        let lib = PathBuf::from(path.replace("\\\\", "\\"));
+                        if lib.join("steamapps").is_dir() {
+                            extra.push(lib);
+                        }
+                        rest = &rest[6..];
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    for lib in extra {
+        if !roots.contains(&lib) {
+            roots.push(lib);
+        }
+    }
+    roots
+}
+
+/// Pastas em steamapps\\common sem appmanifest correspondente.
+fn steam_orphan_folders(ignored: &[String]) -> Vec<Residue> {
+    // Pastas compartilhadas da própria Steam: nunca são resíduo.
+    let shared = ["steamworks shared", "steam controller configs"];
+    let mut out: Vec<Residue> = Vec::new();
+    for root in steam_library_roots() {
+        let steamapps = root.join("steamapps");
+        let mut installed_dirs: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&steamapps) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("appmanifest_") && name.ends_with(".acf") {
+                    if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                        if let Some(dir) = vdf_value(&text, "installdir") {
+                            installed_dirs.push(dir.trim().to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        let common = steamapps.join("common");
+        if let Ok(entries) = std::fs::read_dir(&common) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let folder = entry.file_name().to_string_lossy().into_owned();
+                let folder_lower = folder.trim().to_lowercase();
+                let path_lower = path.to_string_lossy().to_lowercase();
+                if shared.contains(&folder_lower.as_str())
+                    || installed_dirs.contains(&folder_lower)
+                    || ignored.contains(&path_lower)
+                {
+                    continue;
+                }
+                out.push((
+                    "orfa".into(),
+                    format!(
+                        "Pasta de jogo Steam sem manifesto — jogo não instalado, {} ocupando disco (confira): {}",
+                        format_size_mb(folder_size_mb(&path)),
+                        path.display()
+                    ),
+                    path.to_string_lossy().into(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Este resíduo precisa de administrador para apagar?
@@ -2913,7 +3020,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.5.7", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.5.8", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -4377,6 +4484,13 @@ mod tests {
             split_windows_args(r#"--uninstall "C:\Program Files\App""#),
             vec!["--uninstall", r"C:\Program Files\App"]
         );
+    }
+
+    #[test]
+    fn le_installdir_do_manifesto_steam() {
+        let acf = "\"AppState\" { \"appid\" \"1091500\" \"installdir\" \"Cyberpunk 2077\" }";
+        assert_eq!(vdf_value(acf, "installdir"), Some("Cyberpunk 2077"));
+        assert_eq!(vdf_value(acf, "path"), None);
     }
 
     #[test]
