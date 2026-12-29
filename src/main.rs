@@ -199,7 +199,7 @@ if(-not $tempBytes){$tempBytes=0}
 $plan=((powercfg /getactivescheme) -join ' ') -replace '.*\(([^)]*)\).*','$1'
 $game=(Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar').AutoGameModeEnabled
 $transp=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize').EnableTransparency
-$startup=@(Get-CimInstance Win32_StartupCommand).Count
+$startup=@(Get-CimInstance Win32_StartupCommand | Group-Object { $exe=$_.Command.Trim(); if($exe.StartsWith('"')){ $exe=($exe -split '"')[1] } elseif($exe -match '^(.+?\.exe)'){ $exe=$Matches[1] }; $exe=[Environment]::ExpandEnvironmentVariables($exe).ToLowerInvariant().Replace('/','\'); "$($_.Name.ToLowerInvariant())|$exe" }).Count
 $ramFree=[math]::Round($os.FreePhysicalMemory/1MB,1); $ramTotal=[math]::Round($os.TotalVisibleMemorySize/1MB,1)
 $diskFree=[math]::Round($disk.FreeSpace/1GB,1); $diskTotal=[math]::Round($disk.Size/1GB,1)
 $tempMB=[math]::Round($tempBytes/1MB,1)
@@ -217,6 +217,20 @@ if($diskTotal -gt 0 -and $diskFree/$diskTotal -lt 0.15){$lines+='⚠ Disco com m
 if($tempMB -gt 500){$lines+='⚠ Mais de 500 MB de temporários: vale limpar.'}
 if($up -gt 72){$lines+='⚠ Mais de 3 dias sem reiniciar. Reiniciar de verdade resolve muita lentidão boba.'}
 if($startup -gt 15){$lines+='⚠ Muita coisa na inicialização. Revise e desligue só o que você reconhece.'}
+$drvRede=Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -eq 'NET' -and $_.DriverDate } | Sort-Object DriverDate -Descending | Select-Object -First 1
+if($drvRede -and ($drvRede.DriverProviderName -match 'Microsoft' -or ((Get-Date)-$drvRede.DriverDate).TotalDays -gt 730)){
+  $lines+="⚠ Driver de rede desatualizado: $($drvRede.DeviceName), $($drvRede.DriverProviderName) $($drvRede.DriverVersion) de $($drvRede.DriverDate.ToString('dd/MM/yyyy')). Atualize em Sistema e extras > Driver de rede: buscar."
+}
+$drvGpu=Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -eq 'DISPLAY' -and $_.DriverDate } | Sort-Object DriverDate -Descending | Select-Object -First 1
+if($drvGpu -and ((Get-Date)-$drvGpu.DriverDate).TotalDays -gt 730){
+  $lines+="⚠ Driver de vídeo antigo: $($drvGpu.DeviceName), de $($drvGpu.DriverDate.ToString('dd/MM/yyyy')). Atualize pelo site da AMD/NVIDIA/Intel."
+}
+if(Get-Command winget -ErrorAction SilentlyContinue){
+  $wg=& winget upgrade --accept-source-agreements 2>$null | Out-String
+  if($wg -match '(\d+)\s+(atualiza|upgrades? available)'){
+    $lines+="⚠ $($Matches[1]) programa(s) com atualização disponível. Veja em Debloat e drivers > Atualizações de apps."
+  }
+}
 $lines -join "`n"
 "#;
     match run_ps(script) {
@@ -399,9 +413,14 @@ fn action_needs_admin(id: &str) -> bool {
         id,
         "dns_cloudflare"
             | "dns_auto"
+            | "net_optimize"
+            | "net_restore"
+            | "net_driver"
             | "hags_on"
             | "restore_point"
             | "clean_deep"
+            | "windows_update_pause"
+            | "winget_upgrade_all"
     )
 }
 
@@ -444,6 +463,312 @@ fn action_helper_mode() -> bool {
     let result = do_action(&args[2]);
     let _ = std::fs::write(&args[3], result);
     true
+}
+
+// ---------------------------------------------------------------------------
+// Rede (v1.6.5): diagnóstico, otimização reversível e driver automático.
+// Scripts PowerShell embutidos; mesma lógica do pacote Rede do Covil.
+// ---------------------------------------------------------------------------
+
+const NET_COMMON_PS: &str = r##"
+$ErrorActionPreference='Continue'
+function Get-AdaptadorRede {
+  $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' |
+    Sort-Object ReceiveLinkSpeed -Descending | Select-Object -First 1
+  if (-not $a) { throw 'Nenhum adaptador de rede ativo encontrado.' }
+  return $a
+}
+function Get-DriverRede($a) {
+  $base = $a.InterfaceDescription -replace ' #\d+$',''
+  Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
+    Where-Object { $_.DeviceClass -eq 'NET' -and $_.DeviceName -like "$base*" } |
+    Select-Object -First 1
+}
+function Ping-Resumo($alvo,$rotulo) {
+  $r = Test-Connection -ComputerName $alvo -Count 10 -ErrorAction SilentlyContinue
+  $t = @($r | ForEach-Object { $_.ResponseTime })
+  if ($t.Count -eq 0) { return "$rotulo ($alvo): sem resposta" }
+  $media = [math]::Round(($t | Measure-Object -Average).Average,1)
+  $perda = [math]::Round(((10-$t.Count)/10)*100,0)
+  return "$rotulo ($alvo): media $media ms, perda $perda%"
+}
+"##;
+
+const NET_DIAG_PS: &str = r##"
+$a = Get-AdaptadorRede
+$link = [math]::Round($a.ReceiveLinkSpeed/1000000,0)
+"Adaptador: $($a.Name) ($($a.InterfaceDescription))"
+"Link negociado: $link Mbps"
+if ($link -lt 1000) { '>> Abaixo de 1 Gbps: cabo, porta do roteador/switch ou duplex. Nenhum ajuste passa desse teto.' }
+$drv = Get-DriverRede $a
+if ($drv) {
+  $idade = [math]::Round(((Get-Date)-$drv.DriverDate).TotalDays/365,1)
+  "Driver: $($drv.DriverProviderName) $($drv.DriverVersion), de $($drv.DriverDate.ToString('dd/MM/yyyy')) ($idade anos)"
+  if ($drv.DriverProviderName -match 'Microsoft' -or $idade -ge 2) { '>> Driver generico/antigo: use o botao Driver de rede para buscar o oficial.' }
+}
+$ip = Get-NetIPConfiguration -InterfaceAlias $a.Name
+"IPv4: $($ip.IPv4Address.IPAddress) | Gateway: $($ip.IPv4DefaultGateway.NextHop)"
+"DNS: $($ip.DNSServer.ServerAddresses -join ', ')"
+$iface = Get-NetIPInterface -InterfaceAlias $a.Name -AddressFamily IPv4
+"DHCP: $($iface.Dhcp) | MTU: $($iface.NlMtu)"
+$stats = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue
+if ($stats) { "Erros de pacote: entrada $($stats.ReceivedPacketErrors), saida $($stats.OutboundPacketErrors)" }
+Get-NetAdapterAdvancedProperty -Name $a.Name -ErrorAction SilentlyContinue |
+  Where-Object { $_.DisplayName -match 'Flow Control|Interrupt Moderation|Energy|Green|Large Send|Speed.*Duplex|Jumbo' } |
+  ForEach-Object { "  $($_.DisplayName) = $($_.DisplayValue)" }
+if ($ip.IPv4DefaultGateway.NextHop) { Ping-Resumo $ip.IPv4DefaultGateway.NextHop 'Gateway' }
+Ping-Resumo '1.1.1.1' 'Cloudflare'
+"##;
+
+const NET_OPTIMIZE_PS: &str = r##"
+$a = Get-AdaptadorRede
+$nome = $a.Name
+$dir = Join-Path $env:LOCALAPPDATA 'OtimizadorDoCovil'
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+$backupPath = Join-Path $dir 'rede-backup.json'
+$props = Get-NetAdapterAdvancedProperty -Name $nome -ErrorAction SilentlyContinue
+$pm = Get-NetAdapterPowerManagement -Name $nome -ErrorAction SilentlyContinue
+$rss = Get-NetAdapterRss -Name $nome -ErrorAction SilentlyContinue
+$rsc = Get-NetAdapterRsc -Name $nome -ErrorAction SilentlyContinue
+$qos = Get-NetAdapterBinding -Name $nome -ComponentID ms_pacer -ErrorAction SilentlyContinue
+$tcp = Get-NetTCPSetting -SettingName InternetCustom -ErrorAction SilentlyContinue
+$iface = Get-NetIPInterface -InterfaceAlias $nome -AddressFamily IPv4
+$bk = [ordered]@{
+  adaptador = $nome
+  propriedades = @()
+  powerMgmt = if ($pm) { "$($pm.AllowComputerToTurnOffDevice)" } else { $null }
+  rss = if ($rss) { [bool]$rss.Enabled } else { $null }
+  rsc = if ($rsc) { [bool]($rsc.IPv4Enabled -or $rsc.IPv6Enabled) } else { $null }
+  qos = if ($qos) { [bool]$qos.Enabled } else { $null }
+  autotuning = if ($tcp) { "$($tcp.AutoTuningLevelLocal)" } else { $null }
+  mtu = $iface.NlMtu
+}
+$bk | ConvertTo-Json -Depth 5 | Set-Content $backupPath -Encoding UTF8
+$mudancas = @()
+$regras = @(
+  @{ P='Energy Efficient|Green Ethernet|Power Saving|EEE'; D='Disabled|Desativado|Off' },
+  @{ P='Jumbo'; D='Disabled|Desativado|Off' },
+  @{ P='Large Send Offload|LSO'; D='Disabled|Desativado|Off' },
+  @{ P='Speed.*Duplex'; D='Auto' },
+  @{ P='Flow Control'; D='Disabled|Desativado|Off' },
+  @{ P='^Interrupt Moderation$'; D='Disabled|Desativado|Off' }
+)
+foreach ($regra in $regras) {
+  foreach ($p in @($props)) {
+    if ($p.DisplayName -notmatch $regra.P) { continue }
+    if ($p.DisplayValue -match $regra.D) { continue }
+    $idx = -1
+    for ($i=0; $i -lt @($p.ValidDisplayValues).Count; $i++) {
+      if ($p.ValidDisplayValues[$i] -match $regra.D) { $idx = $i; break }
+    }
+    if ($idx -lt 0) { continue }
+    $bk.propriedades += [ordered]@{ nome=$p.DisplayName; keyword=$p.RegistryKeyword; valor="$($p.RegistryValue)"; display=$p.DisplayValue }
+    $bk | ConvertTo-Json -Depth 5 | Set-Content $backupPath -Encoding UTF8
+    try {
+      Set-NetAdapterAdvancedProperty -Name $nome -RegistryKeyword $p.RegistryKeyword -RegistryValue @($p.ValidRegistryValues)[$idx] -ErrorAction Stop
+      $mudancas += "$($p.DisplayName): '$($p.DisplayValue)' -> '$($p.ValidDisplayValues[$idx])'"
+    } catch { "Falha em $($p.DisplayName): $($_.Exception.Message)" }
+  }
+}
+if ($pm -and $pm.AllowComputerToTurnOffDevice -eq 'Enabled') {
+  try { Set-NetAdapterPowerManagement -Name $nome -AllowComputerToTurnOffDevice Disabled -ErrorAction Stop; $mudancas += 'Windows proibido de desligar a placa de rede' } catch {}
+}
+if ($rss -and -not $rss.Enabled) { try { Enable-NetAdapterRss -Name $nome -ErrorAction Stop; $mudancas += 'RSS ligado' } catch {} }
+if ($rsc -and ($rsc.IPv4Enabled -or $rsc.IPv6Enabled)) { try { Disable-NetAdapterRsc -Name $nome -ErrorAction Stop; $mudancas += 'RSC desligado' } catch {} }
+if ($qos -and -not $qos.Enabled) { try { Enable-NetAdapterBinding -Name $nome -ComponentID ms_pacer -ErrorAction Stop; $mudancas += 'QoS ligado' } catch {} }
+if ($tcp -and $tcp.AutoTuningLevelLocal -ne 'Normal') {
+  try { Set-NetTCPSetting -SettingName InternetCustom -AutoTuningLevelLocal Normal -ErrorAction Stop; $mudancas += "Autotuning TCP: $($tcp.AutoTuningLevelLocal) -> Normal" } catch {}
+}
+if ($mudancas.Count -eq 0) { 'Nenhum ajuste necessario: a rede ja estava configurada certo.' }
+else { $mudancas | ForEach-Object { "Alterado: $_" } }
+"Backup para restaurar: $backupPath"
+for ($i=0; $i -lt 30; $i++) {
+  Start-Sleep -Seconds 1
+  $a2 = Get-NetAdapter -Name $nome -ErrorAction SilentlyContinue
+  if ($a2 -and $a2.Status -eq 'Up') { break }
+}
+$a2 = Get-NetAdapter -Name $nome -ErrorAction SilentlyContinue
+if ($a2) { "Link agora: $([math]::Round($a2.ReceiveLinkSpeed/1000000,0)) Mbps" }
+$gw = (Get-NetIPConfiguration -InterfaceAlias $nome).IPv4DefaultGateway.NextHop
+if ($gw) { Ping-Resumo $gw 'Gateway' }
+Ping-Resumo '1.1.1.1' 'Cloudflare'
+"##;
+
+const NET_RESTORE_PS: &str = r##"
+$backupPath = Join-Path $env:LOCALAPPDATA 'OtimizadorDoCovil\rede-backup.json'
+if (-not (Test-Path $backupPath)) { throw 'Nenhum backup de rede encontrado. Rode Otimizar rede antes.' }
+$bk = Get-Content $backupPath -Raw | ConvertFrom-Json
+$nome = $bk.adaptador
+foreach ($p in @($bk.propriedades)) {
+  try { Set-NetAdapterAdvancedProperty -Name $nome -RegistryKeyword $p.keyword -RegistryValue $p.valor -ErrorAction Stop; "$($p.nome) voltou para '$($p.display)'" } catch { "Falha em $($p.nome)" }
+}
+if ($bk.powerMgmt) { try { Set-NetAdapterPowerManagement -Name $nome -AllowComputerToTurnOffDevice $bk.powerMgmt -ErrorAction Stop } catch {} }
+if ($null -ne $bk.rss) { try { if ($bk.rss) { Enable-NetAdapterRss -Name $nome } else { Disable-NetAdapterRss -Name $nome } } catch {} }
+if ($null -ne $bk.rsc) { try { if ($bk.rsc) { Enable-NetAdapterRsc -Name $nome } else { Disable-NetAdapterRsc -Name $nome } } catch {} }
+if ($null -ne $bk.qos) { try { if ($bk.qos) { Enable-NetAdapterBinding -Name $nome -ComponentID ms_pacer } else { Disable-NetAdapterBinding -Name $nome -ComponentID ms_pacer } } catch {} }
+if ($bk.autotuning) { try { Set-NetTCPSetting -SettingName InternetCustom -AutoTuningLevelLocal $bk.autotuning -ErrorAction Stop } catch {} }
+if ($bk.mtu) { try { Set-NetIPInterface -InterfaceAlias $nome -AddressFamily IPv4 -NlMtu ([int]$bk.mtu) -ErrorAction Stop } catch {} }
+'Rede restaurada para os valores do backup.'
+$gw = (Get-NetIPConfiguration -InterfaceAlias $nome).IPv4DefaultGateway.NextHop
+if ($gw) { Ping-Resumo $gw 'Gateway' }
+"##;
+
+const NET_DRIVER_PS: &str = r##"
+$a = Get-AdaptadorRede
+$drv = Get-DriverRede $a
+$placa = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+$os = Get-CimInstance Win32_OperatingSystem
+"Maquina: $($placa.Manufacturer) $($placa.Product) | $($os.Caption) build $($os.BuildNumber)"
+if ($drv) { "Driver de rede instalado: $($drv.DriverProviderName) $($drv.DriverVersion), de $($drv.DriverDate.ToString('dd/MM/yyyy'))" }
+
+function Instalar-PacoteDriver($arquivoZip, $origem) {
+  $destino = Join-Path $env:TEMP ('covil-driver-' + (Get-Date -Format 'HHmmss'))
+  Expand-Archive -Path $arquivoZip -DestinationPath $destino -Force
+  $infs = Get-ChildItem -Path $destino -Recurse -File -Filter '*.inf' -ErrorAction SilentlyContinue
+  if (-not $infs) { throw 'Nenhum .inf dentro do pacote. Instalacao abortada.' }
+  try {
+    Enable-ComputerRestore -Drive $env:SystemDrive -ErrorAction SilentlyContinue
+    Checkpoint-Computer -Description 'Otimizador do Covil - antes do driver de rede' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+    'Ponto de restauracao criado.'
+  } catch { 'Ponto de restauracao nao criado (limite do Windows ou protecao desligada).' }
+  if ($drv -and $drv.InfName) {
+    $pastaAntigo = Join-Path $env:LOCALAPPDATA 'OtimizadorDoCovil\driver-antigo'
+    New-Item -ItemType Directory -Path $pastaAntigo -Force | Out-Null
+    & pnputil.exe /export-driver $drv.InfName $pastaAntigo | Out-Null
+    "Driver atual exportado para $pastaAntigo"
+  }
+  "Pacote extraido com $($infs.Count) arquivo(s) .inf: $(($infs | ForEach-Object Name) -join ', ')"
+  'Instalando o driver (pnputil, so entra se casar com o hardware)... a conexao cai por alguns segundos.'
+  $saida = & pnputil.exe /add-driver "$destino\*.inf" /subdirs /install 2>&1 | Out-String
+  "pnputil (codigo $LASTEXITCODE):"
+  $saida.Trim()
+  $drvMeio = Get-DriverRede (Get-AdaptadorRede)
+  if ($drv -and $drvMeio -and $drvMeio.DriverVersion -eq $drv.DriverVersion) {
+    'pnputil nao trocou o driver ativo. Tentando o instalador do proprio pacote...'
+    $setup = Get-ChildItem -Path $destino -Recurse -File -Filter '*.exe' -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match 'setup|install' } | Select-Object -First 1
+    if ($setup) {
+      $assinatura = Get-AuthenticodeSignature -FilePath $setup.FullName -ErrorAction SilentlyContinue
+      if ($assinatura -and $assinatura.Status -eq 'Valid' -and $assinatura.SignerCertificate.Subject -match 'Realtek|ASUSTeK|ASUS') {
+        "Instalador do pacote: $($setup.Name) (assinatura conferida)"
+        $proc = Start-Process -FilePath $setup.FullName -ArgumentList '/s' -Wait -PassThru -WorkingDirectory $setup.DirectoryName
+        "Instalador terminou (codigo $($proc.ExitCode))."
+      } else {
+        "Instalador do pacote sem assinatura valida ($($assinatura.Status)); nao executei."
+      }
+    } else {
+      'Pacote sem instalador .exe; so o caminho pnputil.'
+    }
+    'Reiniciando o adaptador para amarrar o driver novo...'
+    try { Restart-NetAdapter -Name $a.Name -ErrorAction Stop } catch { "Restart-NetAdapter falhou: $($_.Exception.Message)" }
+  }
+  for ($i=0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 1
+    $a2 = Get-NetAdapter -Name $a.Name -ErrorAction SilentlyContinue
+    if ($a2 -and $a2.Status -eq 'Up') { break }
+  }
+  $drvNovo = Get-DriverRede (Get-AdaptadorRede)
+  if ($drvNovo) {
+    "Driver agora: $($drvNovo.DriverProviderName) $($drvNovo.DriverVersion), de $($drvNovo.DriverDate.ToString('dd/MM/yyyy'))"
+    if ($drv -and $drvNovo.DriverVersion -eq $drv.DriverVersion) {
+      'A versao nao mudou: o pacote pode nao casar com este hardware, ou precisa reiniciar o PC.'
+    } else {
+      "Driver de rede atualizado com sucesso ($origem)."
+    }
+  }
+  $gw = (Get-NetIPConfiguration -InterfaceAlias $a.Name).IPv4DefaultGateway.NextHop
+  if ($gw) { Ping-Resumo $gw 'Gateway' }
+  Ping-Resumo '1.1.1.1' 'Cloudflare'
+  'Se piorar: Gerenciador de Dispositivos > adaptador de rede > Driver > Reverter Driver.'
+}
+
+# 1) Placa ASUS: consulta a API oficial pelo modelo exato e baixa direto, sem captcha.
+if ($placa.Manufacturer -match 'ASUS|ASUSTeK') {
+  $modelo = $placa.Product.Trim()
+  $osid = if ([int]$os.BuildNumber -ge 22000) { 52 } else { 45 }
+  $api = 'https://www.asus.com/support/api/product.asmx/GetPDDrivers?website=global&model=' +
+         [uri]::EscapeDataString($modelo) + '&osid=' + $osid
+  "Consultando a ASUS pelo modelo '$modelo' (Windows $(if ($osid -eq 52) {'11'} else {'10'}))..."
+  try {
+    $resp = Invoke-RestMethod -Uri $api -TimeoutSec 30 -Headers @{ 'User-Agent' = 'Mozilla/5.0' }
+    $lan = $resp.Result.Obj | Where-Object { $_.Name -eq 'LAN' } | Select-Object -First 1
+    $arquivos = @($lan.Files | Where-Object { $_.DownloadUrl.Global -match '\.zip' } |
+                  Sort-Object ReleaseDate -Descending)
+    if ($arquivos.Count -eq 0) { throw 'A ASUS nao listou driver LAN para este modelo/sistema.' }
+    $cand = $arquivos[0]
+    "Mais novo na ASUS: $($cand.Title) (versao $($cand.Version), $($cand.ReleaseDate), $($cand.FileSize))"
+    $desatualizado = $false
+    if (-not $drv) { $desatualizado = $true }
+    elseif ($drv.DriverProviderName -match 'Microsoft') { $desatualizado = $true }
+    else {
+      try { if ([version]$drv.DriverVersion -lt [version]$cand.Version) { $desatualizado = $true } }
+      catch { if (((Get-Date) - $drv.DriverDate).TotalDays -gt 730) { $desatualizado = $true } }
+    }
+    if (-not $desatualizado) { 'Driver de rede ja esta na versao mais nova da ASUS. Nada a fazer.'; return }
+    'Baixando o pacote oficial da ASUS...'
+    $url = $cand.DownloadUrl.Global -replace ' ', '%20'
+    $zip = Join-Path $env:TEMP ('covil-lan-' + (Get-Date -Format 'HHmmss') + '.zip')
+    Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 300 -Headers @{ 'User-Agent' = 'Mozilla/5.0' }
+    $tam = (Get-Item $zip).Length
+    if ($tam -lt 1MB) { throw "Download veio pequeno demais ($tam bytes). Abortado." }
+    "Baixado: $([math]::Round($tam/1MB,1)) MB"
+    if ($cand.sha256) {
+      $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+      if ($hash -ne $cand.sha256) { throw 'SHA-256 nao confere com o publicado pela ASUS. Instalacao abortada.' }
+      'SHA-256 conferido com o publicado pela ASUS.'
+    }
+    Instalar-PacoteDriver $zip 'ASUS oficial'
+    return
+  } catch {
+    "Busca automatica na ASUS falhou: $($_.Exception.Message)"
+    'Tentando o plano B (instalador ja baixado / pagina da Realtek)...'
+  }
+} else {
+  "Placa $($placa.Manufacturer) nao e ASUS: download automatico por API ainda nao cobre esta marca."
+}
+
+# 2) Plano B: instalador ja presente nos Downloads (assinatura conferida).
+$pastas = @((Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $env:USERPROFILE 'Desktop'))
+$arquivo = $null
+foreach ($p in $pastas) {
+  if (Test-Path $p) {
+    $achado = Get-ChildItem -Path $p -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.Extension -in '.zip','.exe' -and $_.LastWriteTime -gt (Get-Date).AddHours(-6) -and $_.Name -match 'Realtek|Install|NDIS|GbE|LAN' } |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($achado -and (-not $arquivo -or $achado.LastWriteTime -gt $arquivo.LastWriteTime)) { $arquivo = $achado }
+  }
+}
+if ($arquivo -and $arquivo.Extension -eq '.zip') {
+  "Arquivo encontrado: $($arquivo.FullName)"
+  Instalar-PacoteDriver $arquivo.FullName 'arquivo local'
+  return
+}
+if ($arquivo) {
+  $assinatura = Get-AuthenticodeSignature -FilePath $arquivo.FullName -ErrorAction SilentlyContinue
+  if (-not $assinatura -or $assinatura.Status -ne 'Valid' -or $assinatura.SignerCertificate.Subject -notmatch 'Realtek|ASUSTeK|ASUS') {
+    throw "Assinatura do instalador nao confere ($($assinatura.Status)). Instalacao abortada por seguranca."
+  }
+  "Assinatura conferida: $($assinatura.SignerCertificate.Subject)"
+  try {
+    Enable-ComputerRestore -Drive $env:SystemDrive -ErrorAction SilentlyContinue
+    Checkpoint-Computer -Description 'Otimizador do Covil - antes do driver de rede' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+  } catch {}
+  $proc = Start-Process -FilePath $arquivo.FullName -ArgumentList '/s' -Wait -PassThru
+  "Instalador terminou (codigo $($proc.ExitCode))."
+  $drvNovo = Get-DriverRede (Get-AdaptadorRede)
+  if ($drvNovo) { "Driver agora: $($drvNovo.DriverProviderName) $($drvNovo.DriverVersion), de $($drvNovo.DriverDate.ToString('dd/MM/yyyy'))" }
+  return
+}
+Start-Process 'https://www.realtek.com/Download/List?cate_id=584'
+'Abri a pagina oficial da Realtek. Baixe a linha Win10/Win11 NDIS - Not Support Power Saving e clique neste botao de novo.'
+"##;
+
+fn net_action(script: &str) -> String {
+    let full = format!("{NET_COMMON_PS}\n{script}");
+    match run_ps(&full) {
+        Ok(out) => out,
+        Err(e) => format!("✗ Rede: {}", short_error(&e)),
+    }
 }
 
 fn do_action(id: &str) -> String {
@@ -651,11 +976,28 @@ fn do_action(id: &str) -> String {
                 steps.join("\n")
             )
         }
-        "list_startup" => match run_ps(
-            "Get-CimInstance Win32_StartupCommand | Select-Object -First 40 Name,Location | Format-Table -AutoSize | Out-String -Width 200",
-        ) {
-            Ok(out) => format!("Programas que abrem junto com o Windows (desligue os desnecessários em Apps de inicialização):\n{out}"),
-            Err(e) => fail("Inicialização", &e),
+        "list_startup" => {
+            let items = startup_items();
+            if items.is_empty() {
+                fail("Inicialização", "não consegui ler a lista de inicialização.")
+            } else {
+                let linhas: Vec<String> = items
+                    .iter()
+                    .take(40)
+                    .map(|(name, location, _, enabled)| {
+                        format!(
+                            "[{}] {name} ({})",
+                            if *enabled { "LIGADO" } else { "DESLIGADO" },
+                            startup_source_label(location)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "Programas que abrem junto com o Windows ({} no total, sem duplicar):\n{}",
+                    items.len(),
+                    linhas.join("\n")
+                )
+            }
         }
         "top_processes" => match run_ps(
             "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 @{n='Programa';e={$_.ProcessName}},@{n='RAM_MB';e={[math]::Round($_.WorkingSet64/1MB)}},@{n='CPU_s';e={[math]::Round($_.CPU)}} | Format-Table -AutoSize | Out-String -Width 160",
@@ -709,7 +1051,7 @@ $ErrorActionPreference='SilentlyContinue'
 $os=Get-CimInstance Win32_OperatingSystem
 $disk=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
 $tempMB=[math]::Round(((Get-ChildItem $env:TEMP -Recurse -File -Force | Measure-Object Length -Sum).Sum)/1MB)
-$startup=@(Get-CimInstance Win32_StartupCommand).Count
+$startup=@(Get-CimInstance Win32_StartupCommand | Group-Object { $exe=$_.Command.Trim(); if($exe.StartsWith('"')){ $exe=($exe -split '"')[1] } elseif($exe -match '^(.+?\.exe)'){ $exe=$Matches[1] }; $exe=[Environment]::ExpandEnvironmentVariables($exe).ToLowerInvariant().Replace('/','\'); "$($_.Name.ToLowerInvariant())|$exe" }).Count
 $up=[math]::Round(((Get-Date)-$os.LastBootUpTime).TotalHours,1)
 $ramFreePct=[math]::Round($os.FreePhysicalMemory/$os.TotalVisibleMemorySize*100)
 $diskFreePct=if($disk.Size){[math]::Round($disk.FreeSpace/$disk.Size*100)}else{100}
@@ -737,6 +1079,10 @@ $rec | ForEach-Object { "• $_" }
             Ok(out) => out,
             Err(e) => fail("Saúde do PC", &e),
         },
+        "net_diag" => net_action(NET_DIAG_PS),
+        "net_optimize" => net_action(NET_OPTIMIZE_PS),
+        "net_restore" => net_action(NET_RESTORE_PS),
+        "net_driver" => net_action(NET_DRIVER_PS),
         "analyze_cleanup" => match run_ps(
             r#"
 function Tam($path,$filtro='*'){ if(Test-Path $path){ [math]::Round(((Get-ChildItem $path -Recurse -File -Force -Filter $filtro -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1MB,1) } else { 0 } }
@@ -842,34 +1188,139 @@ $ErrorActionPreference='SilentlyContinue'
 $problemas=Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } | Select-Object Name,ConfigManagerErrorCode
 $drivers=Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -in 'DISPLAY','MEDIA','NET' -and $_.DriverDate } |
   Sort-Object DeviceClass,DeviceName |
-  ForEach-Object { "$($_.DeviceClass) · $($_.DeviceName) · driver $($_.DriverVersion) de $($_.DriverDate.ToString('dd/MM/yyyy'))" }
+  ForEach-Object {
+    $velho = ((Get-Date)-$_.DriverDate).TotalDays -gt 730 -or $_.DriverProviderName -match 'Microsoft'
+    $marca = if($velho){' ⚠ DESATUALIZADO'}else{''}
+    "$($_.DeviceClass) · $($_.DeviceName) · driver $($_.DriverVersion) de $($_.DriverDate.ToString('dd/MM/yyyy'))$marca"
+  }
 $lines=@()
 if($problemas){ $lines+='⚠ Dispositivos com problema:'; $problemas | ForEach-Object { $lines+="• $($_.Name) (código $($_.ConfigManagerErrorCode))" } }
 else{ $lines+='✓ Nenhum dispositivo com erro no Gerenciador de Dispositivos.' }
 $lines+='Drivers principais (vídeo/áudio/rede):'
 $lines+=$drivers
-$lines+='Driver de GPU se atualiza pelo site da NVIDIA/AMD/Intel — programa que promete atualizar todos os drivers costuma instalar o errado.'
+$velhos=@(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -in 'DISPLAY','MEDIA','NET' -and $_.DriverDate -and (((Get-Date)-$_.DriverDate).TotalDays -gt 730 -or $_.DriverProviderName -match 'Microsoft') }).Count
+if($velhos -gt 0){ $lines+="⚠ $velhos driver(s) principal(is) desatualizado(s). O de rede o Otimizador busca e instala sozinho (Sistema e extras > Driver de rede: buscar); GPU, pelo site da NVIDIA/AMD/Intel." }
+else{ $lines+='✓ Drivers principais em dia.' }
+$lines+='Programa que promete atualizar todos os drivers costuma instalar o errado; aqui só entra driver oficial conferido.'
 $lines -join "`n"
 "#,
         ) {
             Ok(out) => out,
             Err(e) => fail("Drivers", &e),
         },
-        "winget_list" => match run_cmd(
-            "winget",
-            &["upgrade", "--accept-source-agreements"],
+        // winget sai com codigo diferente de zero quando algum pacote
+        // falha ou nao ha atualizacao; a saida continua valendo, entao
+        // captura tudo e resume em vez de tratar como erro seco.
+        "winget_list" => match run_ps(
+            r#"
+$saida=& winget upgrade --accept-source-agreements 2>&1 | Out-String
+function Extrair-Itens($saida){
+  $linhas=$saida -split "`r?`n"
+  $cab=$linhas | Where-Object { $_ -match '^(Nome|Name)\s' } | Select-Object -First 1
+  $itens=@()
+  if($cab){
+    $iId=$cab.IndexOf('ID'); $iVer=[math]::Max($cab.IndexOf('Vers'),$cab.IndexOf('Version'))
+    $iDisp=[math]::Max($cab.IndexOf('Dispon'),$cab.IndexOf('Available'))
+    foreach($linha in $linhas){
+      if($linha.Length -gt $iDisp -and $linha -notmatch '^(Nome|Name)\s' -and $linha -notmatch '^-+$' -and $linha -notmatch 'atualiza|upgrades? available'){
+        $nome=$linha.Substring(0,$iId).Trim()
+        $atual=$linha.Substring($iVer,$iDisp-$iVer).Trim()
+        $resto=$linha.Substring($iDisp).Trim() -split '\s+'
+        if($nome -and $resto.Count -ge 1){ $itens+="• ${nome}: $atual -> $($resto[0])" }
+      }
+    }
+  }
+  $itens
+}
+$itens=Extrair-Itens $saida
+if($itens){ $itens -join "`n"; "Total: $($itens.Count) programa(s) com atualizacao disponivel." }
+elseif($saida -match 'Nenhum|No available|No installed'){ 'Nenhum programa com atualizacao disponivel. Tudo em dia.' }
+else{ $saida.Trim() }
+"#,
         ) {
             Ok(out) => format!("Atualizações de aplicativos disponíveis (winget):\n{out}"),
-            Err(e) => fail("Winget", &format!("não consegui listar (winget ausente ou sem atualizações). {e}")),
+            Err(e) => fail("Winget", &format!("não consegui listar (winget ausente?). {e}")),
         },
-        "winget_upgrade_all" => match run_cmd(
-            "winget",
-            &[
-                "upgrade", "--all", "--silent",
-                "--accept-package-agreements", "--accept-source-agreements",
-            ],
+        "winget_upgrade_all" => match run_ps(
+            r#"
+function Rodar-WingetUsuario($argumentos){
+  $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if(-not $admin){
+    return (& winget $argumentos 2>&1 | Out-String)
+  }
+  $tmp=Join-Path $env:TEMP ('covil-winget-' + (Get-Date -Format 'HHmmssfff') + '.txt')
+  $cmd="cmd /c winget $($argumentos -join ' ') > `"$tmp`" 2>&1"
+  $p=Start-Process runas.exe -ArgumentList '/trustlevel:0x20000', $cmd -Wait -PassThru -WindowStyle Hidden
+  if(Test-Path $tmp){ $saida=Get-Content $tmp -Raw; Remove-Item $tmp -Force; return $saida }
+  return ''
+}
+# Pacote do usuario nao atualiza elevado e pacote da maquina pede
+# administrador: duas passadas, cada uma no escopo certo.
+$saidaUsuario=Rodar-WingetUsuario @('upgrade','--all','--silent','--accept-package-agreements','--accept-source-agreements','--scope','user')
+$saidaMaquina=& winget upgrade --all --silent --accept-package-agreements --accept-source-agreements --scope machine 2>&1 | Out-String
+$saida="$saidaUsuario`n$saidaMaquina"
+$codigo=$LASTEXITCODE
+$linhas=$saida -split "`r?`n" | Where-Object { $_ -match 'Successfully installed|instalado com|Failed|falha|error|erro' }
+if($linhas){ $linhas -join "`n" }
+function Extrair-Ids($saida){
+  $linhas=$saida -split "`r?`n"
+  $cab=$linhas | Where-Object { $_ -match '^(Nome|Name)\s' } | Select-Object -First 1
+  $ids=@()
+  if($cab){
+    $iId=$cab.IndexOf('ID'); $iVer=[math]::Max($cab.IndexOf('Vers'),$cab.IndexOf('Version'))
+    foreach($linha in $linhas){
+      if($linha.Length -gt $iVer -and $linha -notmatch '^(Nome|Name)\s' -and $linha -notmatch '^-+$' -and $linha -notmatch 'atualiza|upgrades? available'){
+        $id=$linha.Substring($iId,$iVer-$iId).Trim()
+        if($id){ $ids+=$id }
+      }
+    }
+  }
+  $ids
+}
+# Quem nao aceitou modo silencioso (OBS, Epic, NanaZip...) ganha uma
+# passada interativa, um por um: o instalador abre na tela e o
+# usuario conclui clicando, em vez de ficar para tras sem explicacao.
+$antes=& winget upgrade --accept-source-agreements 2>&1 | Out-String
+foreach($id in (Extrair-Ids $antes)){
+  "Atualizando $id com o instalador na tela (conclua clicando se ele pedir)..."
+  $tentativa=& winget upgrade --id $id --accept-package-agreements --accept-source-agreements 2>&1 | Out-String
+  if($tentativa -match 'escopo do usuario|user scope|privilegios de administrador|administrator privileges'){
+    $tentativa=Rodar-WingetUsuario @('upgrade','--id',$id,'--accept-package-agreements','--accept-source-agreements')
+  }
+  ($tentativa -split "`r?`n" | Where-Object { $_ -match 'Successfully installed|instalado com|Failed|falha|error|erro' }) -join "`n"
+}
+$restantes=& winget upgrade --accept-source-agreements 2>&1 | Out-String
+function Extrair-Itens($saida){
+  $linhas=$saida -split "`r?`n"
+  $cab=$linhas | Where-Object { $_ -match '^(Nome|Name)\s' } | Select-Object -First 1
+  $itens=@()
+  if($cab){
+    $iId=$cab.IndexOf('ID'); $iVer=[math]::Max($cab.IndexOf('Vers'),$cab.IndexOf('Version'))
+    $iDisp=[math]::Max($cab.IndexOf('Dispon'),$cab.IndexOf('Available'))
+    foreach($linha in $linhas){
+      if($linha.Length -gt $iDisp -and $linha -notmatch '^(Nome|Name)\s' -and $linha -notmatch '^-+$' -and $linha -notmatch 'atualiza|upgrades? available'){
+        $nome=$linha.Substring(0,$iId).Trim()
+        $atual=$linha.Substring($iVer,$iDisp-$iVer).Trim()
+        $resto=$linha.Substring($iDisp).Trim() -split '\s+'
+        if($nome -and $resto.Count -ge 1){ $itens+="• ${nome}: $atual -> $($resto[0])" }
+      }
+    }
+  }
+  $itens
+}
+$nomes=Extrair-Itens $restantes
+if($nomes){
+  "Restaram $($nomes.Count) programa(s) sem atualizar:"
+  $nomes -join "`n"
+  'Esses resistiram ate ao instalador na tela. Feche o programa por completo (inclusive na bandeja, perto do relogio) e clique de novo, ou atualize pelo proprio aplicativo.'
+} elseif($restantes -match 'Nenhum|No available|No installed'){
+  'Todos os aplicativos atualizados. Nada restou.'
+} else {
+  "winget terminou (codigo $codigo). Confira em Atualizacoes de apps o que restou."
+}
+"#,
         ) {
-            Ok(out) => format!("Atualização de aplicativos concluída:\n{out}"),
+            Ok(out) => format!("Atualização de aplicativos (winget):\n{out}"),
             Err(e) => fail("Winget", &e),
         },
         "windows_update_scan" => {
@@ -879,6 +1330,36 @@ $lines -join "`n"
                 Err(e) => fail("Windows Update", &e),
             }
         }
+        "windows_update_pause" => match run_ps(
+            r#"
+$ErrorActionPreference='Stop'
+$chave='HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+$agora=(Get-Date).ToUniversalTime()
+$expira=(Get-ItemProperty $chave -Name PauseUpdatesExpiryTime -ErrorAction SilentlyContinue).PauseUpdatesExpiryTime
+$pausado=$false
+if($expira){ try{ $pausado=[datetime]::Parse($expira).ToUniversalTime() -gt $agora }catch{} }
+if($pausado){
+  foreach($nome in 'PauseFeatureUpdatesStartTime','PauseQualityUpdatesStartTime','PauseUpdatesStartTime','PauseFeatureUpdatesEndTime','PauseQualityUpdatesEndTime','PauseUpdatesExpiryTime'){
+    Remove-ItemProperty $chave -Name $nome -ErrorAction SilentlyContinue
+  }
+  'Windows Update retomado: as atualizacoes voltam a baixar e instalar normalmente. Use Buscar Windows Update para conferir o que ficou pendente.'
+} else {
+  $inicio=$agora.ToString('yyyy-MM-ddTHH:mm:ssZ')
+  $fim=$agora.AddDays(35).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  New-ItemProperty $chave -Name FlightSettingsMaxPauseDays -Value 35 -PropertyType DWord -Force | Out-Null
+  foreach($nome in 'PauseFeatureUpdatesStartTime','PauseQualityUpdatesStartTime','PauseUpdatesStartTime'){
+    New-ItemProperty $chave -Name $nome -Value $inicio -PropertyType String -Force | Out-Null
+  }
+  foreach($nome in 'PauseFeatureUpdatesEndTime','PauseQualityUpdatesEndTime','PauseUpdatesExpiryTime'){
+    New-ItemProperty $chave -Name $nome -Value $fim -PropertyType String -Force | Out-Null
+  }
+  "Windows Update pausado por 35 dias (ate $($agora.AddDays(35).ToLocalTime().ToString('dd/MM/yyyy'))). Nada baixa nem instala nesse periodo - nem correcao de seguranca. Para retomar antes, clique neste mesmo botao."
+}
+"#,
+        ) {
+            Ok(out) => out,
+            Err(e) => fail("Windows Update", &format!("precisa de administrador. {e}")),
+        },
         "temperatures" => match run_ps(TEMPERATURES_PS) {
             Ok(out) => out,
             Err(e) => fail("Temperaturas", &e),
@@ -1073,6 +1554,9 @@ fn is_modifying(id: &str) -> bool {
             | "otimizacao_completa"
             | "dns_cloudflare"
             | "dns_auto"
+            | "net_optimize"
+            | "net_restore"
+            | "net_driver"
             | "clean_deep"
             | "debloat_remove"
             | "edge_remove"
@@ -1128,16 +1612,19 @@ fn startup_items() -> Vec<(String, String, String, bool)> {
     let script = r#"
 $ErrorActionPreference='SilentlyContinue'
 function Estado($hive,$nome){
-  $v=(Get-ItemProperty "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name $nome).$nome
+  # HKU nao e unidade padrao do PowerShell: usa o provedor Registry::
+  $caminho=if($hive -like 'HKU:*'){ "Registry::HKEY_USERS\$($hive.Substring(5))\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" }
+           else { "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" }
+  $v=(Get-ItemProperty $caminho -Name $nome).$nome
   if($v -and $v[0] -eq 3){ '0' } else { '1' }
 }
 Get-CimInstance Win32_StartupCommand | ForEach-Object {
-  $hive=if($_.Location -like 'HKLM*'){'HKLM:'}elseif($_.Location -like 'HKCU*'){'HKCU:'}else{''}
+  $hive=if($_.Location -like 'HKLM*'){'HKLM:'}elseif($_.Location -like 'HKCU*'){'HKCU:'}elseif($_.Location -match '^HKU\\(S-[0-9-]+)'){"HKU:\$($Matches[1])"}else{''}
   $estado=if($hive){ Estado $hive $_.Name } else { '1' }
   "$($_.Name)|$($_.Location)|$estado|$($_.Command)"
 }
 "#;
-    match run_ps(script) {
+    let items = match run_ps(script) {
         Ok(out) => out
             .lines()
             .filter_map(|line| {
@@ -1152,22 +1639,222 @@ Get-CimInstance Win32_StartupCommand | ForEach-Object {
                     Some((name, location, command, enabled))
                 }
             })
-            .collect(),
+            .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
+    };
+    dedupe_startup_items(items)
+}
+
+/// Extrai e normaliza o executável de um comando de inicialização:
+/// sem aspas, sem argumentos, variáveis de ambiente expandidas,
+/// minúsculas e barras uniformes. É a chave da deduplicação.
+fn normalize_startup_exe(command: &str) -> String {
+    let cmd = command.trim();
+    let exe = if let Some(rest) = cmd.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest).to_string()
+    } else {
+        let lower = cmd.to_lowercase();
+        match lower.find(".exe") {
+            Some(pos) => cmd[..pos + 4].to_string(),
+            None => cmd.split_whitespace().next().unwrap_or("").to_string(),
+        }
+    };
+    // Expande %VARIAVEL% com o ambiente do processo (no Windows real
+    // resolve %ProgramFiles%, %LOCALAPPDATA% etc.).
+    let mut expanded = String::new();
+    let mut rest = exe.as_str();
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let var = &after[..end];
+                match std::env::var(var) {
+                    Ok(value) => expanded.push_str(&value),
+                    Err(_) => {
+                        expanded.push('%');
+                        expanded.push_str(var);
+                        expanded.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                expanded.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
     }
+    expanded.push_str(rest);
+    expanded.trim().replace('/', "\\").to_lowercase()
+}
+
+/// Rótulo curto e discreto da fonte de uma entrada de inicialização.
+/// Aceita vários locais separados por quebra de linha (item deduplicado).
+fn startup_source_label(location: &str) -> String {
+    let mut labels: Vec<&str> = Vec::new();
+    for loc in location.lines() {
+        let upper = loc.to_uppercase();
+        let label = if upper.contains("WOW6432NODE") {
+            "HKLM 32 bits"
+        } else if upper.starts_with("HKLM") {
+            "HKLM"
+        } else if upper.starts_with("HKCU") {
+            "HKCU"
+        } else if upper.starts_with("HKU") {
+            "HKU"
+        } else {
+            "pasta Inicializar"
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels.join("+")
+}
+
+/// O Win32_StartupCommand devolve o mesmo programa uma vez por fonte
+/// (HKCU Run, HKLM Run, HKLM WOW6432Node, pasta Inicializar...), e a
+/// lista mostrava AMDNoiseSuppression três vezes. O Gerenciador de
+/// Tarefas mostra uma linha por programa; aqui agrupamos por
+/// nome + executável normalizado, guardando todos os locais (um por
+/// linha) para o liga/desliga alcançar todas as fontes. Estado: se
+/// qualquer fonte estiver ligada (StartupApproved), o programa abre
+/// junto com o Windows, então a linha fica LIGADO.
+fn dedupe_startup_items(
+    items: Vec<(String, String, String, bool)>,
+) -> Vec<(String, String, String, bool)> {
+    let mut merged: Vec<(String, String, String, bool)> = Vec::new();
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for (name, location, command, enabled) in items {
+        let exe = normalize_startup_exe(&command);
+        let key = (
+            name.trim().to_lowercase(),
+            if exe.is_empty() {
+                command.trim().to_lowercase()
+            } else {
+                exe
+            },
+        );
+        match keys.iter().position(|k| *k == key) {
+            Some(idx) => {
+                let existing = &mut merged[idx];
+                if !existing.1.lines().any(|l| l == location) {
+                    existing.1.push('\n');
+                    existing.1.push_str(&location);
+                }
+                existing.3 = existing.3 || enabled;
+            }
+            None => {
+                keys.push(key);
+                merged.push((name, location, command, enabled));
+            }
+        }
+    }
+    merged
 }
 
 /// Liga/desliga um item de inicialização do jeito oficial do Windows
 /// (StartupApproved), sem apagar o registro do programa.
+/// Liga/desliga em todas as fontes do item (depois da deduplicação um
+/// programa pode ter entrada em HKCU, HKLM e pasta Inicializar ao mesmo
+/// tempo). Sem isso, desligar uma fonte só deixaria o programa abrindo
+/// pela outra, diferente do Gerenciador de Tarefas.
 fn toggle_startup(name: &str, location: &str, enable: bool) -> String {
+    let locais: Vec<&str> = location.lines().filter(|l| !l.trim().is_empty()).collect();
+    if locais.len() <= 1 {
+        return toggle_startup_one(name, location, enable);
+    }
+    let mut mensagens: Vec<String> = Vec::new();
+    for local in locais {
+        let msg = toggle_startup_one(name, local, enable);
+        if !mensagens.contains(&msg) {
+            mensagens.push(msg);
+        }
+    }
+    mensagens.join("\n")
+}
+
+fn toggle_startup_one(name: &str, location: &str, enable: bool) -> String {
+    let hive_owned;
     let hive = if location.starts_with("HKLM") {
         "HKLM"
     } else if location.starts_with("HKCU") {
         "HKCU"
+    } else if location.starts_with("HKU\\") {
+        // Ex.: HKU\S-1-5-19\SOFTWARE\...\Run (contas de servico do
+        // Windows, onde o OneDriveSetup se esconde). O StartupApproved
+        // fica na mesma hive do item.
+        let sid = location[4..].split('\\').next().unwrap_or("");
+        hive_owned = format!("HKU\\{sid}");
+        &hive_owned
     } else {
-        return format!(
-            "✗ “{name}” fica na pasta Inicializar, não no registro. Para desligar, apague o atalho da pasta (Win+R → shell:startup)."
-        );
+        // Item da pasta Inicializar (atalho .lnk): desligar = mover o
+        // atalho para a pasta de reserva do Otimizador, sem apagar.
+        // Restaurar é mover de volta para shell:startup.
+        if enable {
+            return format!(
+                "✗ “{name}” foi desligado movendo o atalho. Para religar, mova o arquivo de volta de %LOCALAPPDATA%\\OtimizadorDoCovil\\inicializar-desligados para a pasta Inicializar (Win+R → shell:startup)."
+            );
+        }
+        let mut pastas: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            pastas.push(
+                std::path::PathBuf::from(appdata)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+            );
+        }
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            pastas.push(
+                std::path::PathBuf::from(program_data)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\StartUp"),
+            );
+        }
+        let reserva = std::env::var("LOCALAPPDATA")
+            .map(|d| {
+                std::path::PathBuf::from(d)
+                    .join(r"OtimizadorDoCovil\inicializar-desligados")
+            })
+            .unwrap_or_else(|_| std::path::PathBuf::from(r"C:\OtimizadorDoCovil\inicializar-desligados"));
+        let _ = std::fs::create_dir_all(&reserva);
+        let mut movidos = 0;
+        for pasta in &pastas {
+            if let Ok(entradas) = std::fs::read_dir(pasta) {
+                for entrada in entradas.flatten() {
+                    let arquivo = entrada.path();
+                    let nome_arquivo = arquivo
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let sem_ext = nome_arquivo
+                        .rsplit_once('.')
+                        .map(|(base, _)| base.to_string())
+                        .unwrap_or_else(|| nome_arquivo.clone());
+                    if nome_arquivo.eq_ignore_ascii_case(name)
+                        || sem_ext.eq_ignore_ascii_case(name)
+                    {
+                        let destino = reserva.join(&nome_arquivo);
+                        if std::fs::rename(&arquivo, &destino).is_ok()
+                            || (std::fs::copy(&arquivo, &destino).is_ok()
+                                && std::fs::remove_file(&arquivo).is_ok())
+                        {
+                            movidos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return if movidos > 0 {
+            format!(
+                "✓ “{name}” desligado: atalho movido para {} (nada apagado; para religar, mova de volta para shell:startup). Vale no próximo login.",
+                reserva.display()
+            )
+        } else {
+            format!(
+                "✗ Não achei o atalho de “{name}” nas pastas Inicializar. Confira em Win+R → shell:startup."
+            )
+        };
     };
     let path = format!(
         r"{hive}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
@@ -2449,6 +3136,23 @@ fn run_uninstaller(command: &str, quiet: bool, progress: &dyn Fn(String)) -> Res
     }
 }
 
+/// Roda o winget sem elevacao mesmo quando o app esta elevado:
+/// pacote de escopo do usuario nao desinstala nem atualiza como
+/// administrador (erro real do Deno, 22/12/2026).
+const WINGET_USUARIO_PS: &str = r#"
+function Rodar-WingetUsuario($argumentos){
+  $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if(-not $admin){
+    return (& winget $argumentos 2>&1 | Out-String)
+  }
+  $tmp=Join-Path $env:TEMP ('covil-winget-' + (Get-Date -Format 'HHmmssfff') + '.txt')
+  $cmd="cmd /c winget $($argumentos -join ' ') > `"$tmp`" 2>&1"
+  $p=Start-Process runas.exe -ArgumentList '/trustlevel:0x20000', $cmd -Wait -PassThru -WindowStyle Hidden
+  if(Test-Path $tmp){ $saida=Get-Content $tmp -Raw; Remove-Item $tmp -Force; return $saida }
+  return ''
+}
+"#;
+
 /// Desinstala pelo desinstalador oficial do programa, espera terminar e
 /// já procura o resíduo que sobrou. Devolve (mensagem, resíduos).
 fn uninstall_program(prog: &InstalledProgram, progress: &dyn Fn(String)) -> (String, Vec<Residue>) {
@@ -2463,6 +3167,68 @@ fn uninstall_program(prog: &InstalledProgram, progress: &dyn Fn(String)) -> (Str
             "⚠ O Microsoft Edge não sai pela desinstalação comum — ele recusa (código 93) e volta na atualização do Windows.\nUse a aba “Debloat e drivers” → “Remover Microsoft Edge”: lá a remoção é forçada pelo desinstalador oficial e o retorno automático fica travado por política.".into(),
             Vec::new(),
         );
+    }
+    // Pacote portatil do winget (ex.: Deno em
+    // AppData\Local\Microsoft\WinGet\Packages\DenoLand.Deno_...):
+    // o desinstalador registrado falha; quem remove e o proprio winget,
+    // pelo ID do pacote tirado do nome da pasta.
+    let winget_id = [&prog.install_location, &prog.size_location]
+        .iter()
+        .find_map(|loc| {
+            let pos = loc.to_lowercase().find("\\winget\\packages\\")?;
+            let resto = &loc[pos + 17..];
+            let pasta = resto.split('\\').next()?;
+            let id = pasta.split("_Microsoft.Winget").next()?;
+            if id.contains('.') {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        });
+    if let Some(id) = winget_id {
+        progress(format!(
+            "… “{}” é pacote portátil do winget; desinstalando pelo winget ({id})",
+            prog.name
+        ));
+        let script = format!(
+            "{}\n$saida=Rodar-WingetUsuario @('uninstall','--id',{},'--silent','--accept-source-agreements'); $saida.Trim()",
+            WINGET_USUARIO_PS,
+            ps_quote(&id)
+        );
+        let result = run_ps(&script);
+        for _ in 0..15 {
+            if run_cmd("reg", &["query", &prog.registry_key]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if run_cmd("reg", &["query", &prog.registry_key]).is_ok() {
+            let detail = match &result {
+                Ok(out) => out.clone(),
+                Err(e) => e.clone(),
+            };
+            return (
+                format!(
+                    "⚠ Desinstalação de “{}” pelo winget NÃO confirmada: a entrada continua no registro. Saída do winget: {detail}",
+                    prog.name
+                ),
+                Vec::new(),
+            );
+        }
+        let residues = scan_program_residues(prog);
+        let mut msg = format!(
+            "✓ “{}” desinstalado pelo winget ({id}) e a entrada saiu do registro.",
+            prog.name
+        );
+        if residues.is_empty() {
+            msg.push_str("\n🛡 Nenhum resíduo dele encontrado: desinstalação limpa.");
+        } else {
+            msg.push_str(&format!(
+                "\n⚠ Sobraram {} resíduo(s) dele — veja a lista abaixo e use “Limpar resíduos” para apagar sem deixar rastro.",
+                residues.len()
+            ));
+        }
+        return (msg, residues);
     }
     let quiet = !prog.quiet_uninstall_string.is_empty();
     let command = if quiet {
@@ -2553,10 +3319,14 @@ fn confirm_text(id: &str) -> Option<&'static str> {
         "hags_on" => Some("Ligar o agendamento de GPU (HAGS)?\nPrecisa de administrador e só vale depois de reiniciar o PC."),
         "dns_cloudflare" => Some("Trocar o DNS da rede ativa para Cloudflare (1.1.1.1)?\nPrecisa de administrador. Dá para voltar ao automático aqui mesmo."),
         "dns_auto" => Some("Voltar o DNS da rede ativa para o automático?\nPrecisa de administrador."),
+        "net_optimize" => Some("Otimizar a rede agora?\nDesliga economia de energia da placa, flow control e interrupt moderation, liga RSS/QoS e ajusta o TCP. Backup antes, reversível no botão Restaurar rede. A conexão pode cair por alguns segundos — não faça durante live ou partida."),
+        "net_restore" => Some("Restaurar a rede para os valores de antes da otimização?\nPrecisa de administrador. A conexão pode cair por alguns segundos."),
+        "net_driver" => Some("Buscar e instalar o driver de rede mais novo para a sua placa?\nEle analisa a máquina, consulta o fabricante (ASUS: download direto oficial, com SHA-256 conferido), cria ponto de restauração, exporta o driver atual e instala. A conexão cai por alguns segundos — não faça durante live ou partida."),
         "clean_deep" => Some("Limpeza profunda agora?\nTemporários, Lixeira, miniaturas, Delivery Optimization e cache do Windows Update. O serviço do Update é parado e reiniciado no processo."),
         "debloat_remove" => Some("Remover o bloatware pré-instalado da lista segura?\nNotícias, clima, Clipchamp, Teams pessoal, Copilot, Cortana, Widgets, Solitaire e joguinhos de fábrica. Xbox, Game Bar, Loja, Spotify e utilitários ficam. Tudo pode voltar pela Microsoft Store."),
         "edge_remove" => Some("Remover o Microsoft Edge deste PC e travar o retorno automático?\n\nUse só se você já tem outro navegador (Chrome, Firefox...) como principal. O WebView2 fica e continua atualizando, porque outros programas dependem dele.\n\nAtualização grande de recursos do Windows ainda pode trazer o Edge de volta; se trouxer, remova de novo aqui. Reinstalar por vontade própria: microsoft.com/edge."),
-        "winget_upgrade_all" => Some("Atualizar TODOS os aplicativos pelo winget agora?\nPode demorar e alguns programas vão fechar/reabrir durante a atualização. Salve seu trabalho antes."),
+        "windows_update_pause" => Some("Pausar ou retomar o Windows Update?\n\nSe estiver ativo, pausa por 35 dias: nada baixa nem instala nesse período, nem correção de segurança — use quando uma atualização quebrou algo e você quer esperar a Microsoft corrigir.\n\nSe já estiver pausado, este botão retoma na hora. Desativar de vez não é oferecido de propósito: PC sem correção de segurança vira alvo, e o Windows reativa sozinho mesmo assim."),
+        "winget_upgrade_all" => Some("Atualizar TODOS os aplicativos pelo winget agora?\nRoda como administrador (UAC), porque parte dos programas só atualiza assim. Pode demorar e alguns programas vão fechar/reabrir durante a atualização. Salve seu trabalho antes."),
         _ => None,
     }
 }
@@ -2571,7 +3341,7 @@ mod win {
         action_needs_admin, auto_restore_point, clean_residues, confirm_text, diagnostic,
         do_action, installed_programs, run_elevated_action,
         is_admin, is_modifying, mark_protected_cache, residue_needs_admin, run_ps,
-        run_elevated_residue_clean, scan_general_residues, startup_items, toggle_startup,
+        run_elevated_residue_clean, scan_general_residues, startup_items, startup_source_label, toggle_startup,
         folder_size_mb_capped, format_size_mb, ignore_residue_path, save_measured_size,
         uninstall_program,
         InstalledProgram, Residue,
@@ -2850,6 +3620,7 @@ mod win {
     static LOG_HWND: AtomicUsize = AtomicUsize::new(0);
     static LOG_TEXT: Mutex<String> = Mutex::new(String::new());
     static PROTECTED: AtomicBool = AtomicBool::new(false);
+    static SORT_BY_SIZE: AtomicBool = AtomicBool::new(false);
     static PROTECTION_DONE: AtomicBool = AtomicBool::new(false);
     static BUTTON_HWNDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     static PAGE_CONTROLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -2922,6 +3693,10 @@ mod win {
         (1084, "open_device_manager", "Gerenciador de Dispositivos"),
         (1090, "dns_cloudflare", "DNS Cloudflare (1.1.1.1)"),
         (1091, "dns_auto", "DNS automático"),
+        (1092, "net_diag", "Diagnóstico de rede"),
+        (1093, "net_optimize", "Otimizar rede"),
+        (1094, "net_driver", "Driver de rede: buscar"),
+        (1095, "net_restore", "Restaurar rede"),
         (902, "tab_monitor", "Monitor"),
         (903, "tab_inicializacao", "Inicialização"),
         (1100, "health_score", "Analisar saúde do PC"),
@@ -2940,6 +3715,8 @@ mod win {
         (1123, "residues_clean", "Limpar resíduos"),
         (1124, "residues_clean_all", "Limpar tudo, incl. órfãs"),
         (1125, "programs_filter", "Filtrar"),
+        (1140, "programs_sort_size", "Maiores primeiro"),
+        (1141, "windows_update_pause", "Pausar Windows Update"),
         (1128, "residues_ignore", "Ignorar selecionado (não é resíduo)"),
         (1130, "debloat_list", "Listar bloat instalado"),
         (1131, "debloat_remove", "Remover bloat seguro"),
@@ -2950,6 +3727,7 @@ mod win {
         (1136, "windows_update_scan", "Buscar Windows Update"),
         (1137, "temperatures", "🌡 Medir temperaturas"),
         (1138, "edge_remove", "Remover Microsoft Edge"),
+        (1139, "net_driver", "Atualizar driver de rede"),
     ];
 
     unsafe fn make_font(size: i32, bold: bool) -> HFONT {
@@ -3150,7 +3928,7 @@ mod win {
         let font = make_font(15, false);
         let small = make_font(14, false);
 
-        control(parent, "STATIC", "Otimizador do Covil v1.6.4", 0, 20, 12, 700, 38, 0, title_font);
+        control(parent, "STATIC", "Otimizador do Covil v1.6.20", 0, 20, 12, 700, 38, 0, title_font);
         control(
             parent, "STATIC",
             "Só otimização do Windows, em Rust nativo — sem navegador, sem Electron. Sem FPS milagroso, sem desativar antivírus, sem “limpar registro”: limpeza segura e ajustes reversíveis.",
@@ -3238,16 +4016,16 @@ mod win {
         button(parent, 1082, "Processos que mais pesam", 36, 484, 216, font);
         button(parent, 1083, "Listar inicialização", 262, 484, 216, font);
         button(parent, 1084, "Gerenciador de Dispositivos", 36, 528, 216, font);
+        button(parent, 1141, "Pausar Windows Update", 262, 528, 216, font);
         control(parent, "STATIC", "GPU, SSD, RAM, processos e\ndrivers — tudo no registro abaixo.", 0, 262, 528, 220, 40, 0, small);
 
         group(parent, " Rede avançada ", 518, 412, 482, 178, font);
         button(parent, 1090, "DNS Cloudflare (1.1.1.1)", 534, 440, 216, font);
         button(parent, 1091, "DNS automático", 760, 440, 216, font);
-        control(
-            parent, "STATIC",
-            "DNS rápido ajuda site e jogo a resolver endereço; não baixa ping de partida. Precisa de administrador e dá para voltar ao automático aqui mesmo.",
-            0, 534, 484, 442, 62, 0, small,
-        );
+        button(parent, 1092, "Diagnóstico de rede", 534, 484, 216, font);
+        button(parent, 1093, "Otimizar rede", 760, 484, 216, font);
+        button(parent, 1094, "Driver de rede: buscar", 534, 528, 216, font);
+        button(parent, 1095, "Restaurar rede", 760, 528, 216, font);
 
         group(parent, " Regras da casa ", 20, 600, 980, 88, font);
         control(
@@ -3333,6 +4111,7 @@ mod win {
         let search = control(parent, "EDIT", "", WS_BORDER, 344, 276, 180, 26, 0, small);
         PROGRAM_SEARCH_HWND.store(search as usize, Ordering::SeqCst);
         button(parent, 1125, "Filtrar", 532, 274, 64, small);
+        button(parent, 1140, "Maiores primeiro", 604, 274, 372, small);
         let programs = control(
             parent, "LISTBOX", "",
             LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
@@ -3384,10 +4163,11 @@ mod win {
         button(parent, 1136, "Buscar Windows Update", 332, 446, 286, font);
         button(parent, 1134, "Atualizações de apps", 36, 490, 286, font);
         button(parent, 1135, "Atualizar todos os apps", 332, 490, 286, font);
+        button(parent, 1139, "Atualizar driver de rede", 36, 534, 286, font);
         control(
             parent, "STATIC",
-            "Apps atualizam pelo winget oficial da Microsoft. Driver de GPU, pelo site da NVIDIA/AMD/Intel — programa que promete atualizar todos os drivers costuma instalar o errado.",
-            0, 36, 534, 586, 44, 0, small,
+            "Driver de rede: busca oficial automática pela sua placa. GPU: site da AMD/NVIDIA/Intel. Apps: winget da Microsoft.",
+            0, 332, 534, 286, 44, 0, small,
         );
 
         group(parent, " Temperaturas ", 656, 412, 344, 178, font);
@@ -3739,7 +4519,17 @@ mod win {
         }
         let mut displayed: Vec<usize> = Vec::new();
         if let Ok(programs) = PROGRAMS.lock() {
-            for (i, prog) in programs.iter().enumerate() {
+            let mut ordem: Vec<usize> = (0..programs.len()).collect();
+            if SORT_BY_SIZE.load(Ordering::SeqCst) {
+                ordem.sort_by(|a, b| {
+                    programs[*b]
+                        .size_mb
+                        .partial_cmp(&programs[*a].size_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            for i in ordem {
+                let prog = &programs[i];
                 if !filter.is_empty()
                     && !prog.name.to_lowercase().contains(&filter)
                     && !prog.publisher.to_lowercase().contains(&filter)
@@ -3967,6 +4757,15 @@ mod win {
                             let len = GetWindowTextW(search, buf.as_mut_ptr(), 128);
                             let filter = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
                             fill_programs_list(&filter);
+                        } else if *action == "programs_sort_size" {
+                            let novo = !SORT_BY_SIZE.load(Ordering::SeqCst);
+                            SORT_BY_SIZE.store(novo, Ordering::SeqCst);
+                            append_log(if novo {
+                                "… programas ordenados do maior para o menor (Steam/Ubisoft contam a biblioteca inteira, jogo dentro dela aparece de novo na lista)"
+                            } else {
+                                "… programas em ordem alfabética"
+                            });
+                            fill_programs_list("");
                         } else if *action == "program_uninstall" {
                             match selected_program() {
                                 Some(prog) => {
@@ -4340,10 +5139,11 @@ mod win {
                     let list = STARTUP_LIST_HWND.load(Ordering::SeqCst) as HWND;
                     if !list.is_null() {
                         SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                        for (name, _, _, enabled) in items.iter() {
+                        for (name, location, _, enabled) in items.iter() {
                             let text = format!(
-                                "[{}] {name}",
-                                if *enabled { "LIGADO" } else { "DESLIGADO" }
+                                "[{}] {name} ({})",
+                                if *enabled { "LIGADO" } else { "DESLIGADO" },
+                                startup_source_label(location)
                             );
                             SendMessageW(list, LB_ADDSTRING, 0, wide(&text).as_ptr() as LPARAM);
                         }
@@ -4629,5 +5429,66 @@ mod tests {
         assert_eq!(format_size_mb(0.1), "0,1 MB");
         assert_eq!(format_size_mb(850.0), "850 MB");
         assert_eq!(format_size_mb(2048.0), "2,0 GB");
+    }
+    #[test]
+    fn deduplica_inicializacao_de_fontes_distintas() {
+        // Print real do Lutino (28/12/2026): AMDNoiseSuppression aparecia
+        // 3x (HKLM, HKCU e HKLM 32 bits) e a contagem ia a 11.
+        let items = vec![
+            (
+                "AMDNoiseSuppression".to_string(),
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                r#""C:\Program Files\AMD\AMDNoiseSuppression.exe" -background"#.to_string(),
+                true,
+            ),
+            (
+                "AMDNoiseSuppression".to_string(),
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                r"C:\Program Files\AMD\AMDNoiseSuppression.exe".to_string(),
+                false,
+            ),
+            (
+                "amdnoisesuppression".to_string(),
+                r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                r"C:/Program Files/AMD/AMDNoiseSuppression.exe /silent".to_string(),
+                true,
+            ),
+            (
+                "Discord".to_string(),
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                r#""C:\Users\lutino\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#
+                    .to_string(),
+                false,
+            ),
+            (
+                "Tailscale".to_string(),
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                r"C:\Program Files\Tailscale\tailscale-ipn.exe".to_string(),
+                true,
+            ),
+        ];
+        let deduped = dedupe_startup_items(items);
+        assert_eq!(deduped.len(), 3);
+        let amd = &deduped[0];
+        assert_eq!(amd.0, "AMDNoiseSuppression");
+        // Qualquer fonte ligada = programa abre junto: LIGADO.
+        assert!(amd.3);
+        // Todos os locais guardados p/ o liga/desliga alcançar tudo.
+        assert_eq!(amd.1.lines().count(), 3);
+        assert_eq!(startup_source_label(&amd.1), "HKLM+HKCU+HKLM 32 bits");
+        assert!(!deduped[1].3);
+    }
+
+    #[test]
+    fn normaliza_executavel_da_inicializacao() {
+        assert_eq!(
+            normalize_startup_exe(r#""C:\Program Files\App\app.exe" --minimized"#),
+            r"c:\program files\app\app.exe"
+        );
+        assert_eq!(
+            normalize_startup_exe(r"C:\Program Files\App\app.exe /silent"),
+            r"c:\program files\app\app.exe"
+        );
+        assert_eq!(normalize_startup_exe(""), "");
     }
 }

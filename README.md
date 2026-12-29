@@ -1,11 +1,13 @@
 # Otimizador do Covil — Rust nativo (Windows)
 
 > 🚧 **Projeto em construção.** Este repositório guarda a evolução do
-> Otimizador do Covil versão a versão, do protótipo em Go à v1.6.4 em Rust.
-> A v1.6.4 ainda está em teste e novas versões continuam saindo — use por
+> Otimizador do Covil versão a versão, do protótipo em Go à v1.6.20 em Rust.
+> A v1.6.20 ainda está em teste no Windows real e não foi aprovada — use por
 > sua conta, lendo o que cada botão faz. O histórico completo está no
 > [CHANGELOG.md](CHANGELOG.md) e as notas de cada versão em
-> [`docs/versoes/`](docs/versoes/).
+> [`docs/versoes/`](docs/versoes/). Documentos de apoio:
+> [explicativo](docs/otimizador-do-covil-explicativo.md) e
+> [guia pós-formatação](docs/guia-pos-formatacao-otimizador-do-covil.md).
 
 Aplicativo **só de otimização do Windows**, com a identidade visual do Covil,
 agora em **Rust nativo**: janela própria do Windows, **sem abrir navegador**
@@ -37,6 +39,8 @@ cada um, no registro e na aba Monitor.
 1. Baixe o zip da versão mais recente em
    [Releases](https://github.com/Lutinojustino/otimizador-do-covil/releases).
 2. Extraia e abra o `OtimizadorDoCovil.exe` — é portátil, não instala nada.
+   O zip também traz o código-fonte, as notas da versão e os documentos
+   explicativo e de pós-formatação.
 3. Se o SmartScreen avisar (app sem assinatura paga):
    **Mais informações → Executar assim mesmo**.
 
@@ -66,6 +70,10 @@ extra antes de qualquer ação que mexe no sistema.
 - **Desempenho um por um**: energia, Modo de Jogo, transparência e efeitos
   visuais, sempre com caminho de volta.
 - **Rede**: limpar cache de DNS e teste de ping.
+- **Rede avançada**: diagnóstico de adaptador/driver/link/ping, otimização
+  reversível com backup, restaurar rede e busca/instalação do driver de
+  rede certo pelo fabricante (ASUS pela API oficial, com SHA-256 conferido;
+  outras marcas por instalador assinado ou página oficial).
 - **Manutenção oficial**: ponto de restauração, SFC, Windows Update,
   otimizar unidades.
 - **Aba Sistema e extras**: otimização completa segura em um clique,
@@ -81,8 +89,11 @@ extra antes de qualquer ação que mexe no sistema.
   **análise de limpeza** por categoria com tamanhos, **limpeza profunda**
   e **exportar relatório** para a Área de Trabalho.
 - **Aba Inicialização**: lista dentro do próprio app com estado de cada
-  programa; desativar/ativar pelo mecanismo oficial do Windows
-  (StartupApproved), sem apagar nada, com clique duplo para alternar.
+  programa, **sem duplicar** quem aparece em várias fontes do Windows
+  (uma linha por programa, com as fontes indicadas); desativar/ativar pelo
+  mecanismo oficial do Windows (StartupApproved), sem apagar nada, com
+  clique duplo para alternar — inclusive atalho da pasta Inicializar e
+  item escondido nas contas de serviço (HKU).
 - **Aba Desinstalar**: lista de programas instalados com filtro; desinstala
   pelo desinstalador oficial esperando terminar e **procura o resíduo que
   sobrou** (pasta de instalação, pastas em AppData/ProgramData, chaves de
@@ -94,8 +105,10 @@ extra antes de qualquer ação que mexe no sistema.
   permitidas.
 - **Aba Debloat e drivers**: listar/remover bloatware pré-instalado da lista
   segura, desligar telemetria/sugestões, verificar drivers com problema e
-  datas dos principais, atualizações de apps pelo winget (listar/atualizar
-  todos), busca do Windows Update e **temperaturas/sensores** honestos
+  datas dos principais, **atualizar driver de rede**, atualizações de
+  apps pelo winget nos dois escopos (usuário sem elevação e máquina
+  elevado, com instalador na tela para quem não aceita modo silencioso),
+  busca do Windows Update e **temperaturas/sensores** honestos
   (zona térmica, GPU NVIDIA via nvidia-smi, uso de GPU, temperatura de
   disco; sensor que o Windows não expõe é dito, não inventado).
 - **Ícone próprio** do Lutino (mago + gato preto + círculo mágico dourado)
